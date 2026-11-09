@@ -1,0 +1,264 @@
+"""island-ai: the island's voice helper.
+
+The island starts it as a child and talks JSON lines over stdin / stdout:
+
+  in:  {"cmd":"start","id":N}  begin capturing from the microphone
+       {"cmd":"stop","id":N}   end it and recognise what was said
+       {"cmd":"cancel","id":N} end it and forget it
+       {"cmd":"config","device":"NPU","idle_unload":300}
+  out: {"ev":"state","state":"loading|ready|unloaded","device":"NPU","first":bool}
+       {"ev":"level","id":N,"rms":0..1}            ~30 times a second
+       {"ev":"text","id":N,"text":"…","device":"NPU","ms":int}
+       {"ev":"error","id":N|null,"reason":"…"}
+
+The model loads on the first start (capture begins at once, so nothing said
+while it loads is lost) and is dropped after idle_unload seconds unused.
+Debugging: --file <wav> recognises a file; --selftest compiles the model
+and recognises a second of silence.
+"""
+import concurrent.futures
+import glob
+import json
+import math
+import os
+import select
+import subprocess
+import sys
+import threading
+import time
+
+import numpy as np
+
+SR = 16000
+MIN_AUDIO = 0.2
+MODELS = os.path.expanduser("~/.cache/island-shell/models/parakeet-tdt-0.6b-v3-ov")
+CACHE = os.path.expanduser("~/.cache/island-shell/ov")
+APP_NAME = "island-voice"
+
+
+def level_of(samples):
+    """A 0..1 loudness for the waveform: -50 dBFS is silence, -10 is full."""
+    if len(samples) == 0:
+        return 0.0
+    rms = math.sqrt(float(np.mean(samples * samples)))
+    if rms <= 1e-6:
+        return 0.0
+    return min(1.0, max(0.0, (20 * math.log10(rms) + 50) / 40))
+
+
+class PwCapture:
+    """The default microphone through pw-record, raw s16 mono at 16 kHz."""
+
+    CHUNK = 1066  # bytes: 533 samples, ~33 ms
+
+    def __init__(self, on_level):
+        self.chunks = []
+        self.proc = subprocess.Popen(
+            ["pw-record", "--rate", str(SR), "--channels", "1", "--format", "s16",
+             "-P", "{ application.name = \"%s\" media.name = \"%s\" }" % (APP_NAME, APP_NAME), "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self.reader = threading.Thread(target=self._read, args=(on_level,), daemon=True)
+        self.reader.start()
+
+    def _read(self, on_level):
+        while True:
+            data = self.proc.stdout.read(self.CHUNK)
+            if not data:
+                return
+            samples = np.frombuffer(data[: len(data) // 2 * 2], np.int16).astype(np.float32) / 32768.0
+            self.chunks.append(samples)
+            on_level(level_of(samples))
+
+    def _end(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+        try:
+            self.proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+        self.reader.join(timeout=1)
+
+    def stop(self):
+        self._end()
+        return np.concatenate(self.chunks) if self.chunks else np.zeros(0, np.float32)
+
+    def cancel(self):
+        self._end()
+
+
+class FileCapture:
+    """A WAV file instead of the microphone (--file)."""
+
+    def __init__(self, path):
+        import wave
+
+        with wave.open(path) as w:
+            assert w.getframerate() == SR and w.getnchannels() == 1 and w.getsampwidth() == 2
+            self.samples = np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32) / 32768.0
+
+    def stop(self):
+        return self.samples
+
+    def cancel(self):
+        pass
+
+
+class Helper:
+    def __init__(self, recogniser_factory, capture_factory, out, threaded=True,
+                 cache_empty=None, clock=time.monotonic):
+        self.recogniser_factory = recogniser_factory
+        self.capture_factory = capture_factory
+        self.out = out
+        self.clock = clock
+        self.cache_empty = cache_empty or (lambda: not glob.glob(os.path.join(CACHE, "*.blob")))
+        self.device = "NPU"
+        self.idle_unload = 300.0
+        self.recogniser = None
+        self.loaded_on = None
+        self.loading = False
+        self.load_error = None
+        self.last_used = clock()
+        self.current = None
+        self.capture = None
+        # loading and recognising run one after another, off the stdin loop
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=1) if threaded else None
+        self.busy = 0
+
+    def _run(self, fn):
+        if self.pool is None:
+            fn()
+            return
+        self.busy += 1
+
+        def wrapped():
+            try:
+                fn()
+            except Exception as e:  # a worker must never die silently
+                self.out({"ev": "error", "id": None, "reason": str(e)})
+            finally:
+                self.busy -= 1
+
+        self.pool.submit(wrapped)
+
+    def handle(self, msg):
+        cmd = msg.get("cmd")
+        if cmd == "config":
+            self.device = str(msg.get("device", self.device))
+            self.idle_unload = float(msg.get("idle_unload", self.idle_unload))
+        elif cmd == "start":
+            if self.capture is not None:
+                self.capture.cancel()
+            self.current = msg["id"]
+            ident = self.current
+            self.capture = self.capture_factory(
+                lambda rms: self.out({"ev": "level", "id": ident, "rms": round(rms, 3)}))
+            self.last_used = self.clock()
+            if self.recogniser is None and not self.loading:
+                self.loading = True
+                self._run(self._load)
+        elif cmd == "stop":
+            if msg.get("id") != self.current or self.capture is None:
+                return
+            ident, capture = self.current, self.capture
+            self.current, self.capture = None, None
+            audio = capture.stop()
+            self.last_used = self.clock()
+            if len(audio) < MIN_AUDIO * SR:
+                self.out({"ev": "error", "id": ident, "reason": "empty"})
+                return
+            self._run(lambda: self._recognise(ident, audio))
+        elif cmd == "cancel":
+            if msg.get("id") == self.current and self.capture is not None:
+                self.capture.cancel()
+                self.current, self.capture = None, None
+
+    def _load(self):
+        first = self.cache_empty()
+        wanted = "NPU" if self.device == "auto" else self.device
+        self.out({"ev": "state", "state": "loading", "device": wanted, "first": first})
+        error = None
+        for device in dict.fromkeys([wanted, "CPU"]):
+            try:
+                self.recogniser = self.recogniser_factory(device)
+                self.loaded_on = device
+                break
+            except Exception as e:
+                error = f"{device}: {e}"
+        self.loading = False
+        self.load_error = error
+        if self.recogniser is None:
+            self.out({"ev": "error", "id": None, "reason": error})
+            return
+        self.out({"ev": "state", "state": "ready", "device": self.loaded_on, "first": False})
+
+    def _recognise(self, ident, audio):
+        if self.recogniser is None:
+            if not self.loading:
+                self.loading = True
+                self._load()
+            if self.recogniser is None:
+                self.out({"ev": "error", "id": ident, "reason": self.load_error or "no recogniser"})
+                return
+        started = time.perf_counter()
+        text = self.recogniser(audio)
+        ms = int((time.perf_counter() - started) * 1000)
+        self.last_used = self.clock()
+        self.out({"ev": "text", "id": ident, "text": text, "device": self.loaded_on, "ms": ms})
+
+    def tick(self):
+        """Drop the model after idle_unload seconds unused."""
+        if (self.recogniser is not None and self.capture is None and self.busy == 0
+                and self.clock() - self.last_used > self.idle_unload):
+            self.recogniser = None
+            self.out({"ev": "state", "state": "unloaded", "device": self.loaded_on, "first": False})
+
+
+def parakeet_factory(device):
+    # run with -I, which leaves the script's own directory off the path
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from parakeet import Parakeet
+
+    rec = Parakeet(device, MODELS, CACHE)
+    # the first inference pays for allocations; pay it while loading
+    rec(np.zeros(SR, np.float32))
+    return rec
+
+
+def main():
+    lock = threading.Lock()
+
+    def out(event):
+        with lock:
+            sys.stdout.write(json.dumps(event, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+
+    args = sys.argv[1:]
+    if args and args[0] in ("--file", "--selftest"):
+        rec_started = time.perf_counter()
+        rec = parakeet_factory(args[2] if len(args) > 2 else "NPU")
+        print(f"load {time.perf_counter() - rec_started:.2f} s on {rec.device}", flush=True)
+        audio = FileCapture(args[1]).stop() if args[0] == "--file" else np.zeros(SR, np.float32)
+        t = time.perf_counter()
+        text = rec(audio)
+        print(f"{(time.perf_counter() - t) * 1000:.0f} ms | {text}", flush=True)
+        return
+
+    helper = Helper(parakeet_factory, PwCapture, out)
+    stdin = sys.stdin
+    while True:
+        ready, _, _ = select.select([stdin], [], [], 1.0)
+        if ready:
+            line = stdin.readline()
+            if not line:
+                break
+            try:
+                helper.handle(json.loads(line))
+            except (ValueError, KeyError, TypeError) as e:
+                out({"ev": "error", "id": None, "reason": f"bad command: {e}"})
+        helper.tick()
+    if helper.capture is not None:
+        helper.capture.cancel()
+
+
+if __name__ == "__main__":
+    main()
