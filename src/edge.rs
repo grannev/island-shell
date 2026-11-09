@@ -17,8 +17,6 @@ use crate::island::Rect;
 
 type Rgb = (f64, f64, f64);
 
-/// How far the light reaches into the screen.
-const DEPTH: f64 = 18.0;
 /// The soft leading edge of a travelling front, and the trail it leaves.
 const SOFT: f64 = 140.0;
 const TRAIL: f64 = 320.0;
@@ -171,30 +169,29 @@ impl Edge {
         // a notification's light runs past the corners a little way down
         let top_reach = outline.right_edge + 0.25 * h;
         let lead = island.map_or(0.0, |i| i.rect.w / 2.0 + i.rect.h);
-        let mut lit = false;
         let mut painted: Vec<Rect> = Vec::new();
         // distance from the island along the loop, either way
         let both_ways = |s: f64| s.min(outline.len - s);
+        // the screen's own edges (not the drops' or the island's): the
+        // corners' radius tells where they round off
+        let low = |y: f64| y > h - r - 1.0;
+        let side = |x: f64| x < r + 1.0 || x > w - r - 1.0;
         if self.ember > 0.0 {
             let ember = self.ember;
-            lit |= paint_by(cr, w, h, r, FAILURE_RED, &|side, t| {
-                // distance from the nearer bottom corner, along the edge
-                let d = match side {
-                    Side::Bottom => t.min(w - t),
-                    Side::Left | Side::Right => h - t,
-                    Side::Top => return 0.0,
-                };
+            painted.extend(outline.paint(cr, FAILURE_RED, &|_, x, y| {
+                // distance from the nearer bottom corner, along the edges
+                let d = (h - y) + x.min(w - x);
                 if d > 4.0 * EMBER_REACH { 0.0 } else { ember * (-d / EMBER_REACH).exp() }
-            });
+            }));
         }
         if let Some((colour, strength)) = self.ambient {
-            lit |= paint_by(cr, w, h, r, colour, &|side, t| match side {
+            painted.extend(outline.paint(cr, colour, &|_, x, y| {
                 // brightest under the middle of the screen, as if lit from
                 // behind it, and up the lower part of the sides
-                Side::Bottom => strength * (0.55 + 0.45 * (std::f64::consts::PI * t / w).sin()),
-                Side::Left | Side::Right => strength * 0.55 * ((t - 0.6 * h) / (0.4 * h)).clamp(0.0, 1.0),
-                Side::Top => 0.0,
-            });
+                let bottom = if low(y) { strength * (0.55 + 0.45 * (std::f64::consts::PI * x / w).sin()) } else { 0.0 };
+                let up = if side(x) { strength * 0.55 * ((y - 0.6 * h) / (0.4 * h)).clamp(0.0, 1.0) } else { 0.0 };
+                bottom.max(up)
+            }));
         }
         for p in &self.pulses {
             if p.wave == Wave::Rise {
@@ -203,22 +200,32 @@ impl Edge {
                 let fill = if k < 0.35 { ease_out(k / 0.35) } else if k < 0.5 { 1.0 } else { 1.0 - smooth((k - 0.5) / 0.5) };
                 let alpha = smooth(k / 0.06) * (1.0 - smooth((k - 0.75) / 0.25));
                 let surface = h * 0.55 * fill;
-                lit |= paint_by(cr, w, h, r, p.colour, &|side, t| match side {
-                    Side::Bottom => 0.8 * alpha,
+                painted.extend(outline.paint(cr, p.colour, &|_, x, y| {
+                    let bottom = if low(y) { 0.8 * alpha } else { 0.0 };
                     // the liquid's surface is soft, a little brighter
-                    Side::Left | Side::Right => {
-                        let depth = surface - (h - t);
+                    let up = if side(x) {
+                        let depth = surface - (h - y);
                         if depth < -40.0 { 0.0 } else if depth < 0.0 { alpha * (1.0 + depth / 40.0) } else { alpha * 0.8 }
-                    }
-                    Side::Top => 0.0,
-                });
+                    } else { 0.0 };
+                    bottom.max(up)
+                }));
                 continue;
             }
             let k = ((now - p.start) / p.wave.duration()).clamp(0.0, 1.0);
             let rise = smooth(k / 0.08);
+            // a travelling front's head: where it is and how bright
+            let mut head = None;
             let stops: Vec<(f64, f64)> = match p.wave {
-                Wave::Top => front(ease_out(k) * top_reach, (1.0 - k).powf(1.4) * rise, 0.18),
-                Wave::Around => front(ease_out(k) * far, (1.0 - k).powf(1.2) * rise, 0.22),
+                Wave::Top => {
+                    let (at, alpha) = (ease_out(k) * top_reach, (1.0 - k).powf(1.4) * rise);
+                    head = Some((at, alpha));
+                    front(at, alpha, 0.18)
+                }
+                Wave::Around => {
+                    let (at, alpha) = (ease_out(k) * far, (1.0 - k).powf(1.2) * rise);
+                    head = Some((at, alpha));
+                    front(at, alpha, 0.22)
+                }
                 Wave::Flash => vec![(0.0, rise * (1.0 - smooth((k - 0.15) / 0.85))), (far, rise * (1.0 - smooth((k - 0.15) / 0.85)))],
                 // drawn above, from the bottom corners
                 Wave::Rise => continue,
@@ -227,7 +234,7 @@ impl Edge {
                     let at = (w / 2.0 + lead + 120.0) * ease_out(k);
                     let alpha = (1.0 - k).powf(1.3) * rise;
                     let len = outline.len;
-                    painted.extend(outline.paint(cr, p.colour, &|s| {
+                    painted.extend(outline.paint(cr, p.colour, &|s, _, _| {
                         // only its own way round, from the island
                         let along = if right { s } else { len - s };
                         if along > len / 2.0 { return 0.0; }
@@ -241,11 +248,20 @@ impl Edge {
                 Wave::Shudder => {
                     // out and back, twice, dying away
                     let reach = (lead + 260.0) * (std::f64::consts::PI * k * 2.0).sin().abs() * (1.0 - k);
+                    head = Some((reach, (1.0 - k) * rise));
                     front(reach, (1.0 - k) * rise, 0.25)
                 }
             };
             if stops.iter().any(|s| s.1 > 0.003) {
-                painted.extend(outline.paint(cr, p.colour, &|s| strength_at(&stops, both_ways(s))));
+                painted.extend(outline.paint(cr, p.colour, &|s, _, _| strength_at(&stops, both_ways(s))));
+            }
+            // the head burns whiter than the light it drags behind it, as a
+            // source does against its own glow
+            if let Some((at, alpha)) = head.filter(|h| h.1 > 0.01) {
+                painted.extend(outline.paint(cr, hot(p.colour), &|s, _, _| {
+                    let d = both_ways(s) - at;
+                    if d.abs() > 3.0 * HEAD { 0.0 } else { HEAD_STRENGTH * alpha * (-(d / HEAD).powi(2)).exp() }
+                }));
             }
         }
         if let Some((colour, since, end)) = self.breath {
@@ -254,14 +270,11 @@ impl Edge {
             let phase = ((now - since) / BREATH_PERIOD).fract();
             let breathe = 0.55 + 0.25 * (std::f64::consts::TAU * (now - since) / BREATH_PERIOD).cos();
             let strength = fade_in * fade_out * breathe;
-            // a steady faint rim, and a brighter wave going round on it
-            let rim = 0.35 * strength;
-            let wave: Vec<(f64, f64)> = front(ease_out(phase) * far, strength * (1.0 - phase * 0.6), 0.0)
-                .into_iter().map(|(d, a)| (d, a.max(rim))).chain([(far + SOFT, rim)]).collect();
-            painted.extend(outline.paint(cr, colour, &|s| strength_at(&wave, both_ways(s))));
-        }
-        if lit {
-            painted.extend(strips(w, h));
+            // a steady rim, and a paler wave of light going round on it
+            let rim = 0.5 * strength;
+            painted.extend(outline.paint(cr, colour, &|_, _, _| rim));
+            let wave = front(ease_out(phase) * far, 0.75 * strength * (1.0 - phase * 0.6), 0.0);
+            painted.extend(outline.paint(cr, hot(colour), &|s, _, _| strength_at(&wave, both_ways(s))));
         }
         painted
     }
@@ -299,8 +312,9 @@ const LED_R: f64 = 2.6;
 const LED_HALO: f64 = 11.0;
 
 /// The thin strips along the four edges the light can reach.
+#[cfg(test)]
 pub fn strips(w: f64, h: f64) -> Vec<Rect> {
-    let d = DEPTH + 2.0;
+    let d = crate::outline::DEPTH + 2.0;
     vec![
         Rect { x: 0.0, y: 0.0, w, h: d },
         Rect { x: 0.0, y: h - d, w, h: d },
@@ -322,136 +336,6 @@ fn front(at: f64, alpha: f64, tail: f64) -> Vec<(f64, f64)> {
     stops
 }
 
-/// The screen's four edges.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Side {
-    Top,
-    Bottom,
-    Left,
-    Right,
-}
-
-/// Light the screen's edges in `colour`, its strength along the way given
-/// by `stops` (distance from the island's top centre, strength).
-/// Light the screen's edges in `colour`, its strength at a point given by
-/// `strength(side, t)` (`t` from the left or top end of that edge). Each
-/// edge is one composite: a gradient along it for the strength, through a
-/// precomputed falloff into the screen. Returns whether anything was lit.
-fn paint_by(cr: &Context, w: f64, h: f64, r: f64, colour: Rgb, strength: &dyn Fn(Side, f64) -> f64) -> bool {
-    let falloff_mask = FALLOFF.with(|f| f.clone());
-    let k = FALLOFF_N as f64 / DEPTH;
-    // each edge: where it runs (start, direction, length), and how its
-    // falloff is mapped (the column runs along the edge's normal; the
-    // matrix must stay invertible)
-    let edges = [
-        (Side::Top, 0.0, 0.0, 1.0, 0.0, w, cairo::Matrix::new(1.0, 0.0, 0.0, k, 0.0, 0.0)),
-        (Side::Bottom, 0.0, h, 1.0, 0.0, w, cairo::Matrix::new(1.0, 0.0, 0.0, -k, 0.0, k * h)),
-        (Side::Left, 0.0, 0.0, 0.0, 1.0, h, cairo::Matrix::new(0.0, k, 1.0, 0.0, 0.0, 0.0)),
-        (Side::Right, w, 0.0, 0.0, 1.0, h, cairo::Matrix::new(0.0, -k, 1.0, 0.0, 0.0, k * w)),
-    ];
-    let mut lit = false;
-    for (side, x0, y0, dx, dy, len, matrix) in edges {
-        let n = (len / STEP).ceil() as usize;
-        let samples: Vec<(f64, f64)> = (0..=n).map(|i| {
-            let t = (i as f64 * STEP).min(len);
-            (t, strength(side, t))
-        }).collect();
-        let Some(first) = samples.iter().position(|s| s.1 > 0.003) else { continue };
-        let last = samples.iter().rposition(|s| s.1 > 0.003).unwrap_or(first);
-        let (lo, hi) = (first.saturating_sub(1), (last + 1).min(n));
-        let (t0, t1) = (samples[lo].0, samples[hi].0.max(samples[lo].0 + 1.0));
-        let gradient = cairo::LinearGradient::new(x0 + dx * t0, y0 + dy * t0, x0 + dx * t1, y0 + dy * t1);
-        for (t, a) in &samples[lo..=hi] {
-            gradient.add_color_stop_rgba(((t - t0) / (t1 - t0)).clamp(0.0, 1.0), colour.0, colour.1, colour.2, a.clamp(0.0, 1.0));
-        }
-        lit = true;
-        // the straight stretch stops where the screen's corners round off
-        let (c0, c1) = (t0.max(r), t1.min(len - r));
-        if c1 <= c0 {
-            continue;
-        }
-        let mask = falloff_mask.clone();
-        mask.set_matrix(matrix);
-        cr.save().unwrap();
-        // only the lit stretch of the edge's band
-        let (bx, by) = (x0 + dx * c0 - dy * if x0 > 0.0 { DEPTH } else { 0.0 }, y0 + dy * c0 - dx * if y0 > 0.0 { DEPTH } else { 0.0 });
-        let (bw, bh) = if dx > 0.0 { (c1 - c0, DEPTH) } else { (DEPTH, c1 - c0) };
-        cr.rectangle(bx, by, bw, bh);
-        cr.clip();
-        let _ = cr.set_source(&gradient);
-        let _ = cr.mask(&mask);
-        cr.restore().unwrap();
-    }
-    // the corners: the light follows the screen's rounded edge, dying away
-    // inwards from the arc as it does from a straight edge
-    if r > 0.5 {
-        let corners = [
-            ((0.0, 0.0), (r, r), (Side::Top, 0.0), (Side::Left, 0.0)),
-            ((w - r, 0.0), (w - r, r), (Side::Top, w), (Side::Right, 0.0)),
-            ((0.0, h - r), (r, h - r), (Side::Bottom, 0.0), (Side::Left, h)),
-            ((w - r, h - r), (w - r, h - r), (Side::Bottom, w), (Side::Right, h)),
-        ];
-        for ((sx, sy), (ccx, ccy), (a, ta), (b, tb)) in corners {
-            let s = strength(a, ta).max(strength(b, tb));
-            if s <= 0.003 {
-                continue;
-            }
-            let gradient = cairo::RadialGradient::new(ccx, ccy, 0.0, ccx, ccy, r);
-            gradient.set_extend(cairo::Extend::Pad);
-            // from the centre (deepest) out to the arc (the edge)
-            let steps = 12;
-            for i in (0..=steps).rev() {
-                let d = r * i as f64 / steps as f64;
-                gradient.add_color_stop_rgba((r - d) / r, colour.0, colour.1, colour.2, (s * falloff(d)).clamp(0.0, 1.0));
-            }
-            cr.save().unwrap();
-            cr.rectangle(sx, sy, r, r);
-            cr.clip();
-            let _ = cr.set_source(&gradient);
-            let _ = cr.paint();
-            cr.restore().unwrap();
-            lit = true;
-        }
-    }
-    lit
-}
-
-/// How the light dies away `d` px into the screen: a bright line at the
-/// edge over a wide soft glow.
-fn falloff(d: f64) -> f64 {
-    if d >= DEPTH {
-        return 0.0;
-    }
-    let a = 0.72 * (-d / 2.0).exp() + 0.30 * (-d / 7.0).exp();
-    (a * (1.0 - (d / DEPTH).powi(3))).clamp(0.0, 1.0)
-}
-
-/// Spacing of the strength samples along an edge (logical px).
-const STEP: f64 = 16.0;
-/// Rows of the falloff image (over `DEPTH`).
-const FALLOFF_N: usize = 48;
-
-thread_local! {
-    /// How the light dies away into the screen: a bright line at the edge
-    /// over a wide soft glow (an A8 column, edge at row 0).
-    static FALLOFF: cairo::SurfacePattern = {
-        let mut image = cairo::ImageSurface::create(cairo::Format::A8, 1, FALLOFF_N as i32).expect("falloff");
-        let stride = image.stride() as usize;
-        {
-            let mut data = image.data().expect("falloff data");
-            for row in 0..FALLOFF_N {
-                let d = (row as f64 + 0.5) * DEPTH / FALLOFF_N as f64;
-                data[row * stride] = (255.0 * falloff(d)).round() as u8;
-            }
-        }
-        let pattern = cairo::SurfacePattern::create(&image);
-        pattern.set_extend(cairo::Extend::Pad);
-        // denser than the screen's pixels: nearest is as smooth, and much cheaper
-        pattern.set_filter(cairo::Filter::Fast);
-        pattern
-    };
-}
-
 /// The strength at `d` from the island, between the stops.
 fn strength_at(stops: &[(f64, f64)], d: f64) -> f64 {
     let Some(first) = stops.first() else { return 0.0 };
@@ -465,6 +349,16 @@ fn strength_at(stops: &[(f64, f64)], d: f64) -> f64 {
         }
     }
     stops.last().map_or(0.0, |s| s.1)
+}
+
+/// A front's head: how long it is along the edge (px), how bright.
+const HEAD: f64 = 60.0;
+const HEAD_STRENGTH: f64 = 0.7;
+
+/// The colour run hotter: towards white, as the brightest part of a light.
+fn hot(c: Rgb) -> Rgb {
+    let k = 0.45;
+    (c.0 + (1.0 - c.0) * k, c.1 + (1.0 - c.1) * k, c.2 + (1.0 - c.2) * k)
 }
 
 fn smooth(x: f64) -> f64 {
@@ -580,7 +474,8 @@ mod tests {
         let mut edge = Edge::default();
         edge.set_ember(0.6);
         let (mut s, _) = render(&mut edge, 0.0);
-        assert!(alpha(&mut s, 2, 398) > 20 && alpha(&mut s, 598, 398) > 20);
+        // (just inside the screen's rounded corners)
+        assert!(alpha(&mut s, 7, 393) > 20 && alpha(&mut s, 593, 393) > 20);
         assert_eq!(alpha(&mut s, 300, 399), 0);
         assert_eq!(alpha(&mut s, 0, 100), 0);
         assert!(!edge.is_animating(0.0), "a still glow costs no frames");

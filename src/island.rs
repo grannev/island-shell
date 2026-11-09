@@ -154,12 +154,13 @@ const HALO_STRENGTH: f64 = 0.85;
 const RIM_FEATHER: f64 = 8.0;
 
 /// The rim light's shape for an outline traced by `trace` (box `x0..x1`,
-/// `top..y1`, fillets `fillet` with `smoothing`, under `shear`): an A8
-/// image on whole device pixels at `scale`, and where its corner sits
-/// (logical).
+/// `top..y1`, fillets `fillet` with `smoothing`, under `shear`), on whole
+/// device pixels at `scale`: each pixel's distance from the outline (coded,
+/// `RIM_CODES` per px, `RIM_NONE` beyond the light) and how much of it
+/// shows (fading out up the fillets).
 #[allow(clippy::too_many_arguments)]
 fn rim_mask(scale: f64, shear: Option<cairo::Matrix>, (x0, x1, top, y1): (f64, f64, f64, f64), _r: f64, fillet: f64, smoothing: f64,
-    trace: impl Fn(&Context)) -> Option<(cairo::ImageSurface, (f64, f64))>
+    trace: impl Fn(&Context)) -> Option<RimShape>
 {
     let reach = crate::outline::DEPTH;
     // where the fillets begin on the top edge (with their smoothing)
@@ -172,22 +173,26 @@ fn rim_mask(scale: f64, shear: Option<cairo::Matrix>, (x0, x1, top, y1): (f64, f
     }
     let (w, h) = ((right - left) as usize, (down - up) as usize);
     let mut image = cairo::ImageSurface::create(cairo::Format::A8, w as i32, h as i32).ok()?;
-    // the island's shape, then each pixel's distance from it (exact, in
-    // two passes), then the frame light's falloff over that distance:
-    // smooth at every pixel, and cheap enough to redo as it changes shape
-    {
-        let cr = Context::new(&image).ok()?;
+    let place = |cr: &Context| {
         cr.scale(scale, scale);
         cr.translate(-left / scale, -up / scale);
         if let Some(m) = shear { cr.transform(m); }
+    };
+    // the island's shape, then each pixel's distance from it (exact, in
+    // two passes): smooth at every pixel, and cheap enough to redo as it
+    // changes shape
+    {
+        let cr = Context::new(&image).ok()?;
+        place(&cr);
         trace(&cr);
         cr.set_source_rgba(0.0, 0.0, 0.0, 1.0);
         let _ = cr.fill();
     }
     image.flush();
+    let mut light = vec![RIM_NONE; w * h];
     {
         let stride = image.stride() as usize;
-        let mut data = image.data().ok()?;
+        let data = image.data().ok()?;
         let mut inside = vec![false; w * h];
         for y in 0..h {
             for x in 0..w {
@@ -195,29 +200,23 @@ fn rim_mask(scale: f64, shear: Option<cairo::Matrix>, (x0, x1, top, y1): (f64, f
             }
         }
         let dist = distance_field(&inside, w, h);
-        // the falloff for each (whole) squared distance it reaches: from the
+        // the code for each (whole) squared distance it reaches: from the
         // pixel's centre to the outline, half a pixel in
         let reach = ((crate::outline::DEPTH * scale + 1.0).powi(2)).ceil() as usize;
         let table: Vec<u8> = (0..=reach).map(|d2| {
             let d = ((d2 as f64).sqrt() - 0.5).max(0.0) / scale;
-            (255.0 * crate::outline::falloff(d)).round() as u8
+            if d >= crate::outline::DEPTH { RIM_NONE } else { (d * RIM_CODES).round().min(RIM_NONE as f64 - 1.0) as u8 }
         }).collect();
-        for y in 0..h {
-            for x in 0..w {
-                let d2 = dist[y * w + x] as usize;
-                data[y * stride + x] = table.get(d2).copied().unwrap_or(0);
-            }
+        for (code, d2) in light.iter_mut().zip(&dist) {
+            *code = table.get(*d2 as usize).copied().unwrap_or(RIM_NONE);
         }
     }
-    image.mark_dirty();
+    // nothing on the top edge beyond the fillets, rising to full where the
+    // fillets end below it
+    let mut feather = cairo::ImageSurface::create(cairo::Format::A8, w as i32, h as i32).ok()?;
     {
-        let cr = Context::new(&image).ok()?;
-        cr.scale(scale, scale);
-        cr.translate(-left / scale, -up / scale);
-        // nothing on the top edge beyond the fillets, rising to full where
-        // the fillets end below it
-        if let Some(m) = shear { cr.transform(m); }
-        cr.set_operator(cairo::Operator::DestIn);
+        let cr = Context::new(&feather).ok()?;
+        place(&cr);
         let (l, rr) = (x0 - p - RIM_FEATHER, x1 + p + RIM_FEATHER);
         let across = cairo::LinearGradient::new(l, 0.0, rr, 0.0);
         let f = RIM_FEATHER / (rr - l);
@@ -226,14 +225,65 @@ fn rim_mask(scale: f64, shear: Option<cairo::Matrix>, (x0, x1, top, y1): (f64, f
         }
         let _ = cr.set_source(&across);
         let _ = cr.paint();
+        cr.set_operator(cairo::Operator::DestIn);
         let down_ramp = cairo::LinearGradient::new(0.0, top, 0.0, top + p);
         down_ramp.add_color_stop_rgba(0.0, 0.0, 0.0, 0.0, 0.0);
         down_ramp.add_color_stop_rgba(1.0, 0.0, 0.0, 0.0, 1.0);
         let _ = cr.set_source(&down_ramp);
         let _ = cr.paint();
     }
-    image.flush();
-    Some((image, (left / scale, up / scale)))
+    feather.flush();
+    let stride = feather.stride() as usize;
+    let data = feather.data().ok()?;
+    let shows = (0..h).flat_map(|y| data[y * stride..y * stride + w].iter().copied()).collect();
+    Some(RimShape { w, h, light, shows, origin: (left / scale, up / scale), coloured: Vec::new() })
+}
+
+/// The rim's light as `rim_mask` found it, and pictures of it in each
+/// colour it has been lit in since.
+struct RimShape {
+    w: usize,
+    h: usize,
+    light: Vec<u8>,
+    shows: Vec<u8>,
+    /// where its corner sits (logical)
+    origin: (f64, f64),
+    coloured: Vec<((f64, f64, f64), cairo::ImageSurface)>,
+}
+
+/// Distance codes per px in the rim's shape, and the code for no light.
+const RIM_CODES: f64 = 254.0 / crate::outline::DEPTH;
+const RIM_NONE: u8 = 255;
+
+impl RimShape {
+    /// Its picture in `colour`: the frame light's emitted cross-section by
+    /// each pixel's distance.
+    fn in_colour(&mut self, colour: (f64, f64, f64)) -> Option<&cairo::ImageSurface> {
+        if let Some(i) = self.coloured.iter().position(|c| c.0 == colour) {
+            return Some(&self.coloured[i].1);
+        }
+        let table = crate::outline::glow_table(colour, RIM_CODES);
+        let mut image = cairo::ImageSurface::create(cairo::Format::ARgb32, self.w as i32, self.h as i32).ok()?;
+        let stride = image.stride() as usize;
+        {
+            let mut data = image.data().ok()?;
+            for y in 0..self.h {
+                for x in 0..self.w {
+                    let (code, k) = (self.light[y * self.w + x], self.shows[y * self.w + x] as u32);
+                    if code == RIM_NONE || k == 0 {
+                        continue;
+                    }
+                    let px = table.get(code as usize).copied().unwrap_or(0);
+                    // every channel by how much shows (premultiplied stays so)
+                    let scaled = [24, 16, 8, 0].iter().fold(0u32, |acc, sh| acc | ((((px >> sh) & 0xFF) * k + 127) / 255) << sh);
+                    data[y * stride + x * 4..y * stride + x * 4 + 4].copy_from_slice(&scaled.to_ne_bytes());
+                }
+            }
+        }
+        image.mark_dirty();
+        self.coloured.push((colour, image));
+        self.coloured.last().map(|c| &c.1)
+    }
 }
 
 /// Squared distances from each pixel of a `w` × `h` grid to the nearest
@@ -1075,7 +1125,7 @@ pub struct Island {
     unread_halo: Spring,
     /// the rim light's shape as last drawn: for which outline, the mask,
     /// and where it sits
-    rim_cache: Option<([i64; 9], cairo::ImageSurface, (f64, f64))>,
+    rim_cache: Option<([i64; 9], RimShape)>,
     /// the rim light shown (only on the closed line), 0..1
     rim_shown: Spring,
     /// the surface's centre, as of the last frame drawn
@@ -5751,15 +5801,18 @@ impl Island {
         if rebuild && self.rim_cache.as_ref().is_none_or(|c| c.0 != key) {
             self.rim_cache = rim_mask(scale, shear, (x0, x1, top, y1), r, fillet, self.config.smoothing, |cr| {
                 self.trace_notch_with(cr, x0, x1, top, y1, r, fillet);
-            }).map(|m| (key, m.0, m.1));
+            }).map(|m| (key, m));
         }
-        let Some((_, mask, (dx, dy))) = &self.rim_cache else { return };
+        let Some((_, shape)) = &mut self.rim_cache else { return };
+        let (dx, dy) = shape.origin;
         cr.save().unwrap();
-        cr.translate(*dx, *dy);
+        cr.translate(dx, dy);
         cr.scale(1.0 / scale, 1.0 / scale);
         for &(colour, k) in halo {
-            cr.set_source_rgba(colour.0, colour.1, colour.2, k);
-            let _ = cr.mask_surface(mask, 0.0, 0.0);
+            if let Some(picture) = shape.in_colour(colour) {
+                let _ = cr.set_source_surface(picture, 0.0, 0.0);
+                let _ = cr.paint_with_alpha(k);
+            }
         }
         cr.restore().unwrap();
     }
@@ -8111,5 +8164,83 @@ mod idle_tests {
             t += 1.0 / 60.0;
         }
         assert!(busy < 60 * 60 / 8, "{busy} busy frames in a quiet minute");
+    }
+}
+
+#[cfg(test)]
+mod light_look {
+    use super::*;
+
+    /// Each light at its finest moment on the ThinkBook's screen (scale
+    /// 1.75), over the wallpaper `ISLAND_WALL` names (a PNG of the output's
+    /// pixels) or a dark teal: target/gallery/look-<name>.png, the whole
+    /// screen. For judging the look of the light, not its motion.
+    #[test]
+    #[ignore = "writes target/gallery/look-*.png; set ISLAND_GALLERY=1"]
+    fn light_look() {
+        if std::env::var_os("ISLAND_GALLERY").is_none() { return; }
+        let scale = 1.75;
+        let (w, h) = (1646.0, 1097.0);
+        let wall = std::env::var("ISLAND_WALL").ok()
+            .and_then(|p| cairo::ImageSurface::create_from_png(&mut std::fs::File::open(p).ok()?).ok());
+        type Setup = Box<dyn Fn(&mut Island, Time)>;
+        let blue = (0.165, 0.67, 0.93);
+        let shots: Vec<(&str, Setup, f64)> = vec![
+            ("top-a", Box::new(move |i, t| i.edge.pulse(crate::edge::Wave::Top, blue, t)), 0.25),
+            ("top-b", Box::new(move |i, t| i.edge.pulse(crate::edge::Wave::Top, blue, t)), 0.55),
+            ("around", Box::new(|i, t| i.edge.pulse(crate::edge::Wave::Around, crate::edge::FAILURE_RED, t)), 0.8),
+            ("breath", Box::new(|i, t| { i.auth_started(t - 1.0); }), 0.9),
+            ("flash", Box::new(|i, t| i.edge.pulse(crate::edge::Wave::Flash, crate::edge::SUCCESS_GREEN, t)), 0.12),
+            ("shudder", Box::new(|i, t| i.edge.pulse(crate::edge::Wave::Shudder, crate::edge::FAILURE_RED, t)), 0.14),
+            ("rise", Box::new(|i, t| i.edge.pulse(crate::edge::Wave::Rise, crate::edge::SUCCESS_GREEN, t)), 0.7),
+            ("streak", Box::new(|i, t| i.edge.pulse(crate::edge::Wave::StreakRight, (1.0, 0.55, 0.3), t)), 0.22),
+            ("ember", Box::new(|i, _| i.low_battery = true), 0.1),
+            ("dnd", Box::new(|i, t| i.set_dnd(true, t - 1.5)), 0.1),
+        ];
+        std::fs::create_dir_all("target/gallery").unwrap();
+        for (name, setup, at) in shots {
+            let renderer = Renderer::new(scale);
+            let mut island = tests::gallery_island_pub();
+            island.config.compact.mascot = false;
+            island.mascot_chip = Quintic::at_rest(0.0, CHIP_DUR);
+            island.config.bar = true;
+            island.bar.workspaces = ["1", "2", "3"].iter().map(|n| crate::bar::Workspace { name: n.to_string(), focused: *n == "1", urgent: false, output: "eDP-1".into(), apps: Vec::new() }).collect();
+            island.controls.volume = Some(0.3);
+            island.controls.layout = Some("English".into());
+            island.bar.battery = Some(crate::bar::Battery { percent: 50, charging: false, remaining: None });
+            let scratch = cairo::ImageSurface::create(cairo::Format::ARgb32, (w * scale) as i32, 300).unwrap();
+            let sc = Context::new(&scratch).unwrap();
+            sc.scale(scale, scale);
+            let start = 10.0;
+            let mut now = start - 1.0;
+            let mut set = false;
+            let end = start + at;
+            while now < end {
+                if !set && now >= start - 1.0 / 120.0 {
+                    setup(&mut island, start);
+                    set = true;
+                }
+                island.advance(now);
+                island.draw_edges(&sc, w, h, w / 2.0, now);
+                island.draw(&sc, &renderer, w / 2.0, now);
+                island.draw_bar(&sc, &renderer, w, now);
+                now += 1.0 / 60.0;
+            }
+            let out = cairo::ImageSurface::create(cairo::Format::Rgb24, (w * scale) as i32, (h * scale) as i32).unwrap();
+            let cr = Context::new(&out).unwrap();
+            match &wall {
+                Some(img) => { cr.set_source_surface(img, 0.0, 0.0).unwrap(); cr.paint().unwrap(); }
+                None => { cr.set_source_rgb(0.08, 0.16, 0.20); cr.paint().unwrap(); }
+            }
+            cr.scale(scale, scale);
+            island.advance(end);
+            island.draw_edges(&cr, w, h, w / 2.0, end);
+            island.draw(&cr, &renderer, w / 2.0, end);
+            island.draw_bar(&cr, &renderer, w, end);
+            crate::bezel::paint(&cr, w, h, island.config.screen_corners);
+            island.draw_frame_marks(&cr, &renderer, w, h, end);
+            drop(cr);
+            out.write_to_png(&mut std::fs::File::create(format!("target/gallery/look-{name}.png")).unwrap()).unwrap();
+        }
     }
 }

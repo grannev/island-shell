@@ -248,13 +248,20 @@ A screenshot blinks a rounded shutter in from every side
 (`Curtain::shutter`); Do Not Disturb lights the island's own rim purple and
 unread notifications light it blue (`Island::draw_rim`: drawn with the island
 round its very outline — leaning and drawn out while tugged — from an exact
-distance field of its shape through `outline::falloff`, kept as an A8 mask
+distance field of its shape, coloured through `outline::glow_table` and kept
 while the shape stands still; compact keys `dnd` / `unread` switch them),
 instead of a moon and a dot on its line; only on the closed line (tugged
 too): anything opening puts it out in ~0.2 s, its mask not rebuilt for a
-growing sheet. Frame light at corners is a cairo
-mesh (slices along the arc × rings into the picture) so its strength changes
-smoothly round a turn; while the island is tugged the frame light runs along
+growing sheet. The light is emitted, not painted (`outline::glow`): its
+premultiplied pixels carry more colour than alpha, so the compositor's OVER
+mostly adds them to the picture (`OCCLUSION` 0.45 hides a little); its
+cross-section is a white-hot line, the colour's glow and a 36 px bloom
+(`outline::DEPTH`). Straight stretches are a column of it masked by a
+gradient of the strength; convex corners a ring picture, concave ones a
+rectangle out to the next corner with each pixel's exact distance (cached
+ARGB pictures, nearest-sampled at 3 px per px; never cairo meshes, which
+cost ~2 ms a frame). A travelling front's head is drawn again whiter
+(`edge::hot`), and Touch ID's wave runs paler over its blue rim. While the island is tugged the frame light runs along
 the top under it instead of round its box. Skipping a
 track streaks the cover's colour along the top edge; `ambilight` (off by
 default) lights the bottom edge with the cover's colour and the bass.
@@ -262,8 +269,8 @@ Locking or sleeping from the island (Control
 Center, `island-shell lock|sleep`, mod+l) first switches the screen off into
 the island like an old TV (`src/curtain.rs`), then sends the request; the
 picture comes back out of the island when the locker exits
-(`dbus::watch_unlock`, 6 s fallback; `island-shell wake`). Each edge is one composite (a gradient along it through a precomputed
-falloff mask, only the lit stretch): ~2 ms a frame, never full outline strokes
+(`dbus::watch_unlock`, 6 s fallback; `island-shell wake`). Each piece is one composite (only the lit stretch): ~1.5 ms a frame at 1.5×
+for light round the whole screen (`edge_frame_cost`), never full outline strokes
 (those cost 40–80 ms). Damage is a few rectangles (`app::Damage`), so edge
 strips never turn into a whole-screen copy.
 Touchscreen: the island binds wl_touch (`src/touch.rs`), so sway no longer

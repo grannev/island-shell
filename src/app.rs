@@ -3735,10 +3735,11 @@ mod tests {
         let (w, h) = (1504.0, 1002.0);
         let mut d = Damage::of(crate::edge::strips(w, h));
         assert_eq!(d.0.len(), 4, "four strips, not the whole screen");
-        d.add(Rect { x: 600.0, y: 0.0, w: 300.0, h: 40.0 });
+        // an open sheet hanging well below the top strip
+        d.add(Rect { x: 600.0, y: 0.0, w: 300.0, h: 300.0 });
         assert_eq!(d.0.len(), 5);
-        // the island a frame later overlaps the old one: one rectangle
-        d.add(Rect { x: 602.0, y: 0.0, w: 300.0, h: 42.0 });
+        // the sheet a frame later overlaps the old one: one rectangle
+        d.add(Rect { x: 602.0, y: 0.0, w: 300.0, h: 302.0 });
         assert_eq!(d.0.len(), 5);
         assert!(d.0.iter().all(|r| r.w * r.h < w * h / 2.0));
     }
