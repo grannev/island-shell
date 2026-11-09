@@ -76,6 +76,11 @@ impl Voice {
         self.phase
     }
 
+    /// The current request.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// The key went down: a new request, listening.
     pub fn start(&mut self, now: Time) -> u64 {
         self.id += 1;
@@ -162,6 +167,7 @@ impl Voice {
         };
     }
 
+    #[cfg(test)]
     pub fn caption(&self) -> Option<&str> {
         self.caption.as_deref()
     }
@@ -177,6 +183,7 @@ impl Voice {
         self.outcome = Some(outcome);
     }
 
+    #[cfg(test)]
     pub fn outcome(&self) -> Option<&Outcome> {
         self.outcome.as_ref()
     }

@@ -66,6 +66,9 @@ pub enum Command {
     Record,
     /// `night [on|off|toggle|status]`: night mode (gammastep)
     Night(String),
+    /// `voice <start|stop|cancel>`: the Copilot key's hold (start on the
+    /// press; the release is seen by the island itself)
+    Voice(String),
     /// `compact [all|none|<item> [on|off|toggle]]`: what the closed island
     /// shows at rest, kept in the config file
     Compact(Vec<String>),
@@ -156,6 +159,7 @@ impl Command {
             ["bluetooth"] => Command::Activity(crate::activity::Event::BluetoothOpen),
             ["task", rest @ ..] => Command::Task(crate::tasks::parse(rest, false)?),
             ["progress", rest @ ..] => Command::Task(crate::tasks::parse(rest, true)?),
+            ["voice", action @ ("start" | "stop" | "cancel")] => Command::Voice(action.to_string()),
             ["quit"] => Command::Quit,
             _ => return None,
         })
@@ -163,7 +167,7 @@ impl Command {
 }
 
 pub const USAGE: &str = concat!(
-    "usage: island-shell [toggle|show|hide|dodge|undodge|dodge-toggle|quick|sections|notifications|dnd <on|off|toggle|status>|launcher|wifi|bluetooth|calendar|notes|shelf|downloads|record|night [on|off|toggle]|compact [<item> on|off|toggle]|",
+    "usage: island-shell [toggle|show|hide|dodge|undodge|dodge-toggle|quick|sections|notifications|dnd <on|off|toggle|status>|launcher|wifi|bluetooth|calendar|notes|shelf|downloads|record|voice <start|stop|cancel>|night [on|off|toggle]|compact [<item> on|off|toggle]|",
     "timer <duration|pomodoro|stopwatch|next|pause|resume|toggle|cancel|status>|screenshot <file>|",
     "task [--pid=N] start|set|done|fail|cancel <id> …|task list|progress <title> <n>%|run [--title T] [--] <command>|",
     "status|set <key> <value>|quit]",
@@ -256,6 +260,15 @@ impl Drop for Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_commands_parse() {
+        assert_eq!(Command::parse("voice start"), Some(Command::Voice("start".into())));
+        assert_eq!(Command::parse("voice stop"), Some(Command::Voice("stop".into())));
+        assert_eq!(Command::parse("voice cancel"), Some(Command::Voice("cancel".into())));
+        assert_eq!(Command::parse("voice"), None);
+        assert_eq!(Command::parse("voice dance"), None);
+    }
 
     #[test]
     fn set_keeps_spaces_inside_the_value() {

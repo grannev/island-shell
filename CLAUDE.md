@@ -396,6 +396,19 @@ thread; search itself never probes contents. Query generations and Launcher::dro
 stale work; results arrive through the existing asset wake channel. Never
 read file contents or index hidden/cache/build directories as part of search.
 
+Voice input (2026-11-10, spec `docs/superpowers/specs/2026-11-09-voice-input-design.md`):
+holding the Copilot key (Super+Shift+F23; niri/sway bind it to `island-shell
+voice start`) captures speech; the release is seen as the Shift/Super
+modifiers dropping on the island's exclusive keyboard focus. `ai/island_ai.py`
+(a Python child of the island, its venv in ~/.local/share/island-shell/ai,
+JSON lines on stdin/stdout; Python is allowed here by the user) records with
+pw-record and runs Parakeet TDT 0.6B v3 (OpenVINO IR) with the encoder on the
+NPU (Core Ultra 9 185H, NPU 3720; driver by `scripts/06-npu.sh`, model by
+`scripts/voice-setup.sh`); `src/voice_intent.rs` turns the text into a command
+(whole-utterance rules, Russian numbers) or text typed by `wtype`
+(`src/voice_type.rs`); `src/voice.rs` is the hold and its pill, the frame
+breathes in shifting hues while it listens.
+
 All user applications and file openers use `launch.rs` to run in independent
 systemd user scopes. Never spawn them directly in island-shell.service or use
 setsid alone: service stop/restart kills the entire cgroup, including user

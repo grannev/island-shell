@@ -21,7 +21,7 @@ import glob
 import json
 import math
 import os
-import select
+import queue
 import subprocess
 import sys
 import threading
@@ -243,18 +243,33 @@ def main():
         print(f"{(time.perf_counter() - t) * 1000:.0f} ms | {text}", flush=True)
         return
 
-    helper = Helper(parakeet_factory, PwCapture, out)
-    stdin = sys.stdin
+    serve(Helper(parakeet_factory, PwCapture, out), sys.stdin)
+
+
+def serve(helper, stream):
+    """Handle the commands on `stream` until it closes, ticking the idle
+    timer every second. Lines are read on a thread: select() on a buffered
+    stream misses a second line that arrived with the first."""
+    lines = queue.Queue()
+
+    def read():
+        for line in stream:
+            lines.put(line)
+        lines.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
     while True:
-        ready, _, _ = select.select([stdin], [], [], 1.0)
-        if ready:
-            line = stdin.readline()
-            if not line:
-                break
-            try:
-                helper.handle(json.loads(line))
-            except (ValueError, KeyError, TypeError) as e:
-                out({"ev": "error", "id": None, "reason": f"bad command: {e}"})
+        try:
+            line = lines.get(timeout=1.0)
+        except queue.Empty:
+            helper.tick()
+            continue
+        if line is None:
+            break
+        try:
+            helper.handle(json.loads(line))
+        except (ValueError, KeyError, TypeError) as e:
+            helper.out({"ev": "error", "id": None, "reason": f"bad command: {e}"})
         helper.tick()
     if helper.capture is not None:
         helper.capture.cancel()

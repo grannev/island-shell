@@ -124,6 +124,12 @@ impl Edge {
         }
     }
 
+    /// A slow wave is going round (not fading out).
+    #[cfg(test)]
+    pub fn breathing(&self) -> bool {
+        self.breath.is_some_and(|(_, _, end)| end.is_none())
+    }
+
     /// The island's box and corner radius as drawn (None: not showing).
     pub fn set_island(&mut self, island: Option<(Rect, f64)>) {
         self.island = island;

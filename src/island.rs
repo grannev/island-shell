@@ -511,6 +511,12 @@ pub struct Config {
     pub ambilight: bool,
     /// The bar (Waybar's elements) in drops of the frame in the top corners.
     pub bar: bool,
+    /// Voice input: hold the Copilot key and speak.
+    pub voice: bool,
+    /// Where speech is recognised: NPU, CPU, GPU or auto (NPU first).
+    pub voice_device: String,
+    /// Seconds without a hold before the speech model leaves memory.
+    pub voice_idle_unload: f64,
 }
 
 /// The X1 Titanium's lid corners, measured off a photo: ~55 photo px where
@@ -540,15 +546,18 @@ impl Default for Config {
             edge_light: true,
             ambilight: false,
             bar: false,
+            voice: true,
+            voice_device: "NPU".into(),
+            voice_idle_unload: 300.0,
         }
     }
 }
 
 impl Config {
-    pub const KEYS: [&'static str; 18] = [
+    pub const KEYS: [&'static str; 21] = [
         "smoothing", "liquid", "hover", "output", "clock", "accent",
         "notice_hold", "toast_hold", "silent_after", "dodge", "night_temp", "weather", "compact", "timer_sound",
-        "screen_corners", "edge_light", "ambilight", "bar",
+        "screen_corners", "edge_light", "ambilight", "bar", "voice", "voice_device", "voice_idle_unload",
     ];
 
     pub fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
@@ -598,6 +607,15 @@ impl Config {
             "edge_light" => self.edge_light = number()? != 0.0,
             "ambilight" => self.ambilight = number()? != 0.0,
             "bar" => self.bar = number()? != 0.0,
+            "voice" => self.voice = number()? != 0.0,
+            "voice_device" => {
+                let device = value.trim_matches('"').to_uppercase();
+                if !matches!(device.as_str(), "NPU" | "CPU" | "GPU" | "AUTO") {
+                    return Err(format!("bad voice_device {value:?}: NPU, CPU, GPU or auto"));
+                }
+                self.voice_device = if device == "AUTO" { "auto".into() } else { device };
+            }
+            "voice_idle_unload" => self.voice_idle_unload = number()?.clamp(10.0, 86400.0),
             _ => return Err(format!("unknown setting {key:?} (known: {})", Self::KEYS.join(", "))),
         }
         Ok(())
@@ -608,10 +626,11 @@ impl Config {
         let hex = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         format!(
             "smoothing={} liquid={} hover={} output={} clock={:?} accent=#{:02X}{:02X}{:02X} \
-             notice_hold={} toast_hold={} silent_after={} dodge={} night_temp={} weather={:?} compact={} timer_sound={} screen_corners={} edge_light={} ambilight={} bar={}",
+             notice_hold={} toast_hold={} silent_after={} dodge={} night_temp={} weather={:?} compact={} timer_sound={} screen_corners={} edge_light={} ambilight={} bar={} voice={} voice_device={} voice_idle_unload={}",
             self.smoothing, self.liquid, self.hover as u8, self.output, self.clock,
             hex(r), hex(g), hex(b), self.notice_hold, self.toast_hold, self.silent_after, self.dodge, self.night_temp, self.weather,
             self.compact.describe(), self.timer_sound as u8, self.screen_corners, self.edge_light as u8, self.ambilight as u8, self.bar as u8,
+            self.voice as u8, self.voice_device, self.voice_idle_unload,
         )
     }
 
@@ -1079,6 +1098,10 @@ pub struct Island {
     panel: Quintic,
     pub launcher: Option<Launcher>,
     catalog: crate::apps::Catalog,
+    /// voice input's hold and pill
+    pub voice: crate::voice::Voice,
+    /// where the voice pill was drawn (a click confirms a question)
+    voice_rect: Option<Rect>,
     launcher_icons: std::rc::Rc<crate::iconload::Icons>,
     /// the bar's workspaces' applications: their icon names, from the
     /// desktop entries (forgotten when those change)
@@ -1391,6 +1414,8 @@ impl Island {
             panel: Quintic::at_rest(0.0, PANEL_DUR),
             launcher: None,
             catalog: crate::apps::Catalog::new(),
+            voice: crate::voice::Voice::default(),
+            voice_rect: None,
             launcher_icons: std::rc::Rc::new(crate::iconload::Icons::new()),
             app_icon_names: HashMap::new(),
             file_search: std::rc::Rc::new(crate::files::Search::new()),
@@ -1497,6 +1522,8 @@ impl Island {
             || self.tasks_chip.is_moving(now)
             || self.record_chip.is_moving(now)
             || self.mic_dot.is_moving(now)
+            // the bars follow the voice, the result slides
+            || self.voice.active()
             || self.calendar.as_ref().is_some_and(|c| c.is_animating(now)) && self.calendar_shown()
             || self.notes.is_animating(now) && self.notes_shown()
             || self.shelf.is_animating(now) && self.shelf_shown()
@@ -1856,6 +1883,16 @@ impl Island {
             self.activity_retiring = self.activity.take();
             changed = true;
         }
+        // voice input's result has been shown (or the hold was a tap)
+        if self.voice.over(now) {
+            self.voice.cancel(now);
+            changed = true;
+        }
+        if !self.voice.active() && self.activity.as_ref().is_some_and(|a| a.event == activity::Event::Voice) {
+            self.activity_retiring = self.activity.take();
+            self.voice_rect = None;
+            changed = true;
+        }
         if self.activity_retiring.is_some() && self.pill.state(now).x <= 0.0 {
             self.activity_retiring = None;
             self.activity_art.clear();
@@ -1941,6 +1978,9 @@ impl Island {
             }
         }
         if let Some(t) = self.side_hud.deadline() {
+            consider(t);
+        }
+        if let Some(t) = self.voice.deadline() {
             consider(t);
         }
         if let Some(t) = self.notes.deadline(now, self.notes_shown()) { consider(t); }
@@ -2486,6 +2526,18 @@ impl Island {
     /// Present a live activity. Hardware feedback is immediate, so it
     /// takes the pill from a notification; Touch ID and the launcher still
     /// keep ownership until they close.
+    /// The desktop's applications, as the launcher lists them (refreshed
+    /// in the background when stale).
+    pub fn apps(&mut self) -> std::sync::Arc<Vec<crate::apps::App>> {
+        self.catalog.refresh();
+        self.catalog.apps.clone()
+    }
+
+    /// A click at (`x`, `y`) on the voice pill while it asks a question.
+    pub fn voice_click(&self, x: f64, y: f64) -> bool {
+        self.voice.confirming() && self.voice_rect.is_some_and(|r| x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h)
+    }
+
     pub fn live_activity(&mut self, event: activity::Event, now: Time) {
         {
             use crate::mascot::Reaction;
@@ -3501,6 +3553,16 @@ impl Island {
     }
 
     /// fprintd started a verification.
+    /// Touch ID is asking for a finger.
+    pub fn auth_active(&self) -> bool {
+        self.auth.is_some()
+    }
+
+    /// A screen recording is counting down, starting or running.
+    pub fn recording_active(&self) -> bool {
+        self.recording.is_some()
+    }
+
     pub fn auth_started(&mut self, now: Time) {
         // a password prompt outranks the launcher
         self.launcher = None;
@@ -3767,6 +3829,8 @@ impl Island {
                 (crate::shelf::WIDTH, self.shelf.target_height())
             } else if a.event == activity::Event::TimerMenu {
                 (timer_page::WIDTH, self.timer_page.height(&self.timer_session(now)))
+            } else if a.event == activity::Event::Voice {
+                self.voice.size()
             } else { a.event.size() }
         }));
         let notice_size = self.notice.as_ref().map(|n| {
@@ -4303,6 +4367,12 @@ impl Island {
                         self.notes_rect = Some(Rect { x, y: dy + climb + enter, w: crate::notes::WIDTH, h: bh });
                     }
                     self.notes.draw(cr, renderer, x, dy + climb + enter, content_alpha, now);
+                }
+                if activity.event == activity::Event::Voice {
+                    if content_alpha > 0.9 {
+                        self.voice_rect = Some(Rect { x: x0, y: dy, w: x1 - x0, h: bh });
+                    }
+                    self.voice.draw(cr, renderer, x0, dy + climb + enter, x1 - x0, bh, content_alpha, now);
                 }
                 if activity.event == activity::Event::Tasks {
                     if content_alpha > 0.9 {
@@ -5671,7 +5741,9 @@ impl Island {
         // Touch ID breathes round the screen while it waits for a finger
         let waiting = matches!(self.auth, Some(Auth::Waiting(_))) && self.config.edge_light;
         // the light begins once Touch ID's pill has grown
-        self.edge.breathe(waiting.then_some(crate::edge::TOUCH_ID_BLUE), (now).max(self.auth_start + PILL_LIGHT_DELAY));
+        // voice input glows round it while it listens and thinks
+        let voice = self.voice.glow(now).filter(|_| self.config.edge_light);
+        self.edge.breathe(waiting.then_some(crate::edge::TOUCH_ID_BLUE).or(voice), (now).max(self.auth_start + PILL_LIGHT_DELAY));
         self.edge.set_ember(if self.low_battery && self.config.edge_light { 0.55 } else { 0.0 });
         // music: the bottom edge in the cover's colour, breathing with the bass
         let ambient = self.song.as_ref().filter(|s| s.playing() && self.config.ambilight).map(|song| {
@@ -8135,6 +8207,64 @@ mod halo_look {
     fn halo() {
         std::fs::create_dir_all("target/gallery").unwrap();
         halo_image().write_to_png(&mut std::fs::File::create("target/gallery/halo.png").unwrap()).unwrap();
+    }
+
+    #[test]
+    fn voice_settings_parse() {
+        let mut config = Config::default();
+        assert!(config.voice && config.voice_device == "NPU" && config.voice_idle_unload == 300.0);
+        config.set("voice", "off").unwrap();
+        assert!(!config.voice);
+        config.set("voice_device", "cpu").unwrap();
+        assert_eq!(config.voice_device, "CPU");
+        config.set("voice_device", "auto").unwrap();
+        assert_eq!(config.voice_device, "auto");
+        assert!(config.set("voice_device", "TPU").is_err());
+        config.set("voice_idle_unload", "120").unwrap();
+        assert_eq!(config.voice_idle_unload, 120.0);
+        assert!(config.describe().contains("voice=0 voice_device=auto voice_idle_unload=120"));
+    }
+
+    #[test]
+    fn voice_pill_opens_and_folds() {
+        let renderer = Renderer::new(1.5);
+        let surface = cairo::ImageSurface::create(cairo::Format::ARgb32, 2256, 1000).unwrap();
+        let cr = Context::new(&surface).unwrap();
+        cr.scale(1.5, 1.5);
+        let mut island = tests::gallery_island_pub();
+        let mut now = 1.0;
+        let mut run = |island: &mut Island, secs: f64, now: &mut f64| {
+            for _ in 0..(secs * 60.0) as usize {
+                island.advance(*now);
+                island.draw(&cr, &renderer, 752.0, *now);
+                island.draw_edges(&cr, 1504.0, 1002.0, 752.0, *now);
+                *now += 1.0 / 60.0;
+            }
+        };
+        let id = island.voice.start(now);
+        island.voice.focus_seen();
+        island.live_activity(activity::Event::Voice, now);
+        run(&mut island, 0.5, &mut now);
+        let (b, _) = island.box_geom.unwrap();
+        assert!(b.w >= 299.0 && b.h >= 55.0, "the pill opened: {b:?}");
+        assert!(island.edge.breathing(), "the frame glows while it listens");
+        assert_eq!(island.voice.released(now), crate::voice::Release::Stop(id));
+        assert!(island.voice.recognised(id, now));
+        island.voice.finish(crate::voice::Outcome::Ran { symbol: None, text: "Таймер".into(), hold: 0.8 }, now);
+        run(&mut island, 1.2, &mut now);
+        assert!(island.activity.is_none(), "the pill folded after its result");
+        assert!(!island.voice.active());
+        assert!(!island.edge.breathing(), "the glow went out");
+    }
+
+    #[test]
+    fn a_tapped_voice_pill_goes_away() {
+        let mut island = tests::gallery_island_pub();
+        island.voice.start(1.0);
+        island.live_activity(activity::Event::Voice, 1.0);
+        assert_eq!(island.voice.released(1.1), crate::voice::Release::Tap);
+        island.advance(1.2);
+        assert!(island.activity.is_none());
     }
 
     #[test]

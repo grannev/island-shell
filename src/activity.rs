@@ -63,6 +63,9 @@ pub enum Event {
     NightMode { on: bool },
     /// a screen recording was saved (its first frame, its length)
     Recording { path: PathBuf, thumb: Option<PathBuf>, seconds: u64 },
+    /// voice input, from the press to its result (`voice::Voice` sizes,
+    /// draws and ends it)
+    Voice,
 }
 
 /// The countdown before a recording, in seconds.
@@ -100,6 +103,8 @@ impl Event {
             Event::RecorderMissing => (470.0, PILL_H),
             Event::NightMode { .. } => (300.0, PILL_H),
             Event::Recording { .. } => (400.0, 96.0),
+            // sized by the island from its voice state
+            Event::Voice => (300.0, 56.0),
             Event::WifiOpen | Event::BluetoothOpen => (crate::connections::WIDTH, crate::connections::HEIGHT),
         }
     }
@@ -122,6 +127,7 @@ impl Event {
             Event::NightMode { .. } => 1.8,
             Event::Recording { .. } => 4.5,
             Event::TimerMenu => f64::INFINITY,
+            Event::Voice => f64::INFINITY,
             Event::WifiOpen | Event::BluetoothOpen => f64::INFINITY,
         }
     }
@@ -219,6 +225,8 @@ fn mic_users(streams: &[serde_json::Value], monitors: &[u64]) -> Vec<String> {
         if stream.get("corked").and_then(|v| v.as_bool()) == Some(true)
             || prop("stream.capture.sink") == Some("true")
             || prop("media.name").is_some_and(|n| n.eq_ignore_ascii_case("peak detect"))
+            // the island's own voice input shows its own pill
+            || prop("application.name") == Some("island-voice")
             || stream.get("source").and_then(|v| v.as_u64()).is_some_and(|s| monitors.contains(&s)) {
             return None;
         }
@@ -722,6 +730,8 @@ pub fn draw_pill(
             draw_two_lines(cr, renderer, "Запись сохранена", &format!("{length} · {name}"), x0 + 146.0, cy, enter,
                 crate::menu_style::RED);
         }
+        // drawn by the island from its voice state
+        Event::Voice => {}
         Event::MicMute { muted } => {
             // the symbol bounces as it is struck through or freed
             let s = 1.45 * crate::menu_style::bounce_scale(now - since - 0.05);
@@ -961,6 +971,20 @@ mod tests {
             {"source": 60, "corked": false, "properties": {"application.name": "pavucontrol", "media.name": "Peak detect"}}
         ]"#).unwrap();
         assert_eq!(mic_users(&streams, &[61]), vec!["Telegram Desktop".to_string()]);
+    }
+
+    #[test]
+    fn the_islands_own_voice_capture_is_not_a_microphone_user() {
+        let streams: Vec<serde_json::Value> = serde_json::from_str(r#"[
+            {"source": 60, "corked": false, "properties": {"application.name": "island-voice", "media.name": "island-voice"}}
+        ]"#).unwrap();
+        assert!(mic_users(&streams, &[]).is_empty());
+    }
+
+    #[test]
+    fn the_voice_pill_stays_until_the_island_folds_it() {
+        assert!(Event::Voice.hold().is_infinite());
+        assert_eq!(Event::Voice.size(), (300.0, 56.0));
     }
 
     #[test]

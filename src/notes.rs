@@ -77,6 +77,8 @@ enum Job {
     Save(PathBuf, String),
     Trash(PathBuf),
     Paste,
+    /// a line from voice input: into the pad named `pad`, else the inbox
+    Append { dir: PathBuf, pad: Option<String>, text: String, plain: String },
 }
 
 #[derive(Debug)]
@@ -85,6 +87,7 @@ enum Done {
     Saved(Result<(), String>),
     Trashed,
     Pasted(Option<String>),
+    Appended(Result<(), String>),
 }
 
 fn run(job: Job) -> Done {
@@ -117,6 +120,7 @@ fn run(job: Job) -> Done {
             }
             Done::Trashed
         }
+        Job::Append { dir, pad, text, plain } => Done::Appended(append_on_disk(&dir, pad.as_deref(), &text, &plain).map_err(|e| e.to_string())),
         Job::Paste => {
             let out = std::process::Command::new("wl-paste").args(["--no-newline", "--type", "text/plain;charset=utf-8"])
                 .stderr(std::process::Stdio::null()).output();
@@ -124,6 +128,44 @@ fn run(job: Job) -> Done {
             Done::Pasted(text.filter(|t| !t.is_empty()))
         }
     }
+}
+
+/// The voice inbox's file name and title.
+pub const INBOX: &str = "Входящие";
+
+/// Whether a pad (its file and text) is the one called `name`: by its
+/// title (the first line) or its file name, ignoring case.
+fn pad_named(path: &Path, text: &str, name: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    title_of(text).trim().to_lowercase() == name
+        || path.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase() == name)
+}
+
+/// `line` as a new last line of `text`.
+fn with_line(text: &str, line: &str) -> String {
+    let mut out = text.to_string();
+    if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
+    out.push_str(line);
+    out.push('\n');
+    out
+}
+
+fn append_on_disk(dir: &Path, pad: Option<&str>, text: &str, plain: &str) -> std::io::Result<()> {
+    if let Some(name) = pad {
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(dir).map(|entries| entries.flatten().map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "md" || e == "txt") && p.is_file()).collect()).unwrap_or_default();
+        paths.sort();
+        for path in paths {
+            let current = std::fs::read_to_string(&path).unwrap_or_default();
+            if pad_named(&path, &current, name) {
+                return write_atomically(&path, &with_line(&current, text));
+            }
+        }
+    }
+    let inbox = dir.join(format!("{INBOX}.md"));
+    let line = if pad.is_some() { plain } else { text };
+    let current = std::fs::read_to_string(&inbox).unwrap_or_else(|_| format!("{INBOX}\n"));
+    write_atomically(&inbox, &with_line(&current, line))
 }
 
 fn write_atomically(path: &Path, text: &str) -> std::io::Result<()> {
@@ -207,6 +249,10 @@ pub struct Notes {
     dragging: bool,
     worker: Worker<Job, Done>,
     pending_saves: usize,
+    pending_appends: usize,
+    /// lines spoken while the pads were loading, added once they are in
+    queued_appends: Vec<(Option<String>, String, String)>,
+    loading: bool,
     pub error: Option<String>,
     /// laid out at the last draw: the tabs' hit rects and the text
     tabs: RefCell<Vec<(Hit, Rect)>>,
@@ -241,6 +287,9 @@ impl Notes {
             dragging: false,
             worker: Worker::new("notes", run),
             pending_saves: 0,
+            pending_appends: 0,
+            queued_appends: Vec::new(),
+            loading: false,
             error: None,
             tabs: RefCell::new(Vec::new()),
             ctx: RefCell::new(None),
@@ -273,8 +322,8 @@ impl Notes {
         self.typed_at = now;
         self.armed = None;
         self.error = None;
-        if !self.loaded && !self.offline {
-            self.worker.request(Job::Load(self.dir.clone()));
+        if !self.loaded && !self.offline && !self.loading {
+            self.loading = self.worker.request(Job::Load(self.dir.clone()));
         }
         if self.loaded && self.pads.is_empty() { self.new_pad(now); }
     }
@@ -384,6 +433,42 @@ impl Notes {
         self.switched(from.max(self.pads.len()), -1.0, now);
     }
 
+    /// A line spoken as «заметка …»: into the pad called `pad`, else into
+    /// the inbox pad (`plain` then, the whole phrase). Into the pads in
+    /// memory when the page has them (they are saved as usual), else
+    /// straight to disk on the worker, after any save queued before it.
+    pub fn append(&mut self, pad: Option<&str>, text: &str, plain: &str, now: Time) {
+        if !self.loaded {
+            if self.loading {
+                self.queued_appends.push((pad.map(str::to_string), text.to_string(), plain.to_string()));
+            } else if self.worker.request(Job::Append { dir: self.dir.clone(), pad: pad.map(str::to_string),
+                text: text.to_string(), plain: plain.to_string() }) {
+                self.pending_appends += 1;
+            }
+            return;
+        }
+        let named = pad.and_then(|name| self.pads.iter().position(|p| pad_named(&p.path, &p.text, name)));
+        let (index, line) = match named {
+            Some(i) => (i, text),
+            None => {
+                let inbox = self.dir.join(format!("{INBOX}.md"));
+                let i = match self.pads.iter().position(|p| p.path == inbox) {
+                    Some(i) => i,
+                    None => {
+                        self.pads.push(Pad { path: inbox, text: format!("{INBOX}\n"), dirty_at: None, on_disk: false });
+                        self.pads.len() - 1
+                    }
+                };
+                (i, if pad.is_some() { plain } else { text })
+            }
+        };
+        let pad = &mut self.pads[index];
+        pad.text = with_line(&pad.text, line);
+        pad.dirty_at = Some(now);
+        self.version += 1;
+        self.flush(now, true);
+    }
+
     /// Write every pad whose quiet time is up (all of them when `all`).
     fn flush(&mut self, now: Time, all: bool) {
         for pad in &mut self.pads {
@@ -409,6 +494,7 @@ impl Notes {
             match done {
                 Done::Loaded(found) => {
                     self.loaded = true;
+                    self.loading = false;
                     // pads made while loading stay after the ones on disk
                     let fresh: Vec<Pad> = self.pads.drain(..).filter(|p| !p.text.is_empty()).collect();
                     self.pads = found.into_iter().map(|(path, text)| Pad { path, text, dirty_at: None, on_disk: true }).collect();
@@ -421,7 +507,17 @@ impl Notes {
                     self.anchor = None;
                     self.version += 1;
                     self.reveal_caret(now);
+                    for (pad, text, plain) in std::mem::take(&mut self.queued_appends) {
+                        self.append(pad.as_deref(), &text, &plain, now);
+                    }
                     changed = true;
+                }
+                Done::Appended(result) => {
+                    self.pending_appends = self.pending_appends.saturating_sub(1);
+                    if let Err(e) = result {
+                        self.error = Some(format!("Не удалось дописать заметку: {e}"));
+                        changed = true;
+                    }
                 }
                 Done::Saved(result) => {
                     self.pending_saves = self.pending_saves.saturating_sub(1);
@@ -1115,5 +1211,56 @@ mod tests {
         n.delete(0, 2.0);
         n.delete(0, 2.0 + ARM_FOR + 0.1);
         assert_eq!(n.pads.len(), 2);
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("island-notes-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn settle(n: &mut Notes) {
+        for _ in 0..200 {
+            n.drain(0.0);
+            if n.pending_saves == 0 && n.pending_appends == 0 { return; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the notes worker never answered");
+    }
+
+    #[test]
+    fn append_creates_inbox() {
+        let dir = temp_dir("inbox");
+        let mut n = Notes::in_dir(dir.clone());
+        n.append(None, "купить молоко", "купить молоко", 1.0);
+        settle(&mut n);
+        assert_eq!(std::fs::read_to_string(dir.join("Входящие.md")).unwrap(), "Входящие\nкупить молоко\n");
+        n.append(None, "позвонить маме", "позвонить маме", 2.0);
+        settle(&mut n);
+        assert_eq!(std::fs::read_to_string(dir.join("Входящие.md")).unwrap(), "Входящие\nкупить молоко\nпозвонить маме\n");
+    }
+
+    #[test]
+    fn append_to_named_pad() {
+        let dir = temp_dir("named");
+        std::fs::write(dir.join("2026-11-01.md"), "Покупки\nмолоко").unwrap();
+        let mut n = Notes::in_dir(dir.clone());
+        n.append(Some("покупки"), "хлеб", "в покупки хлеб", 1.0);
+        settle(&mut n);
+        assert_eq!(std::fs::read_to_string(dir.join("2026-11-01.md")).unwrap(), "Покупки\nмолоко\nхлеб\n");
+        // no pad of that name: the whole phrase goes to the inbox
+        n.append(Some("субботу"), "купить цветы", "в субботу купить цветы", 2.0);
+        settle(&mut n);
+        assert_eq!(std::fs::read_to_string(dir.join("Входящие.md")).unwrap(), "Входящие\nв субботу купить цветы\n");
+    }
+
+    #[test]
+    fn append_goes_into_loaded_pads() {
+        let mut n = Notes::offline(&["Покупки\nмолоко", "Идеи"], 0.0);
+        n.append(Some("покупки"), "хлеб", "в покупки хлеб", 1.0);
+        assert_eq!(n.pads[0].text, "Покупки\nмолоко\nхлеб\n");
+        n.append(None, "мысль", "мысль", 1.0);
+        assert!(n.pads.iter().any(|p| p.text == "Входящие\nмысль\n" && p.path.ends_with("Входящие.md")));
     }
 }

@@ -18,6 +18,8 @@ pub enum Event {
     Error { id: Option<u64>, reason: String },
     /// the helper is gone; the next command starts it again
     Exited,
+    /// typing the text into the window failed (from `voice_type`)
+    TypeFailed(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -385,7 +385,16 @@ pub struct App {
     /// what to do once the screen has switched off into the island
     after_off: Option<crate::control::Request>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    /// the keyboard is on one of the island's surfaces
+    keyboard_in: bool,
     modifiers: Modifiers,
+    /// voice input's helper process (started by the first hold)
+    voice: crate::voice_worker::Worker,
+    voice_tx: channel::Sender<crate::voice_worker::Event>,
+    /// a question asked by voice («выйти из сеанса?»): what «да» does, until when
+    voice_confirm: Option<(crate::voice_intent::Intent, Time)>,
+    /// the user's own spellings for typed text (`voice-words.txt`)
+    voice_words: Vec<(String, String)>,
     kbd_interactivity: KeyboardInteractivity,
     /// where the pointer is, in logical px inside the surface
     pointer_at: (f64, f64),
@@ -497,6 +506,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _ = controls.send(crate::control::Request::Refresh);
     let (recorder_tx, recorder_rx) = channel::channel::<crate::recorder::Event>();
     let (bar_tx, bar_rx) = channel::channel::<crate::bar_sources::BarEvent>();
+    let (voice_tx, voice_rx) = channel::channel::<crate::voice_worker::Event>();
+    let voice = {
+        let tx = std::sync::Mutex::new(voice_tx.clone());
+        crate::voice_worker::Worker::new(Arc::new(move |event| { let _ = tx.lock().unwrap().send(event); }))
+    };
 
     let mut island = Island::new(load_config());
     island.update_clock();
@@ -570,6 +584,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         bar_replay: false,
         after_off: None,
         keyboard: None,
+        keyboard_in: false,
+        voice,
+        voice_tx,
+        voice_confirm: None,
+        voice_words: load_voice_words(),
         modifiers: Modifiers::default(),
         kbd_interactivity: KeyboardInteractivity::None,
         pointer_at: (0.0, 0.0),
@@ -749,6 +768,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(layout) = app.wm.as_mut().and_then(|q| q.keyboard_layout().ok().flatten()) {
         app.island.controls.layout = Some(layout);
     }
+
+    loop_handle.insert_source(voice_rx, |event, _, app: &mut App| {
+        if let channel::Event::Msg(event) = event {
+            app.voice_event(event);
+        }
+    })?;
 
     loop_handle.insert_source(network_rx, |event, _, app: &mut App| {
         if let channel::Event::Msg(message) = event {
@@ -1270,6 +1295,7 @@ impl App {
                 self.after_change();
                 return reply;
             }
+            Command::Voice(action) => return self.voice_command(&action, now),
             Command::Timer(command) => {
                 let reply = match self.island.timer_command(&command, now) {
                     Ok(reply) => reply,
@@ -1397,7 +1423,7 @@ impl App {
             KeyboardInteractivity::None
         } else if self.island.launcher.is_some() {
             KeyboardInteractivity::Exclusive
-        } else if self.island.keyboard_panel_open() || self.island.bar.menu_open() {
+        } else if self.island.keyboard_panel_open() || self.island.bar.menu_open() || self.island.voice.wants_keyboard() {
             // (a tray menu opens after the click, so on-demand focus
             // would never arrive)
             KeyboardInteractivity::Exclusive
@@ -1678,6 +1704,8 @@ impl App {
     }
 
     fn after_change(&mut self) {
+        let now = self.frame_time();
+        self.voice_check(now);
         self.play_sounds();
         // the Control Center reads the environment each time it opens
         let quick = self.island.quick_menu_open();
@@ -1735,7 +1763,8 @@ impl App {
         let wants_keyboard = self.island.launcher.is_some() || self.island.replying()
             || (!self.island.is_hidden() && self.island.keyboard_panel_open());
         // a tray menu takes the keys too (arrows, Enter, Escape)
-        self.set_keyboard_focus(wants_keyboard || self.island.bar.menu_open());
+        // a voice hold takes it too, to see the key come up
+        self.set_keyboard_focus(wants_keyboard || self.island.bar.menu_open() || self.island.voice.wants_keyboard());
         // the panel a finger opened has closed by itself
         if self.touch_sticky && !self.gesture.active() && !self.island.touch_revealed(self.clock.predict(false)) {
             self.touch_sticky = false;
@@ -2307,6 +2336,313 @@ impl App {
     }
 }
 
+/// The user's own spellings for typed text: `~/.config/island-shell/voice-words.txt`,
+/// lines of `слово = Replacement` (read once, at start).
+fn load_voice_words() -> Vec<(String, String)> {
+    let path = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
+        .unwrap_or_default().join("island-shell/voice-words.txt");
+    std::fs::read_to_string(path).unwrap_or_default().lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter_map(|l| l.split_once('=').map(|(a, b)| (a.trim().to_string(), b.trim().to_string())))
+        .filter(|(a, b)| !a.is_empty() && !b.is_empty())
+        .collect()
+}
+
+/// «да» and its friends, for a question voice input asked.
+fn is_yes(text: &str) -> bool {
+    let word: String = text.to_lowercase().chars().filter(|c| c.is_alphabetic() || c.is_whitespace()).collect();
+    matches!(word.trim(), "да" | "да да" | "давай" | "ага" | "подтверждаю" | "конечно" | "yes" | "yeah")
+}
+
+// ---- voice input ----------------------------------------------------------
+impl App {
+    /// `island-shell voice start|stop|cancel` (the Copilot key's binding
+    /// sends `start`; the release is seen on the keyboard).
+    fn voice_command(&mut self, action: &str, now: Time) -> String {
+        use crate::voice::Outcome;
+        use crate::voice_worker::Cmd;
+        match action {
+            "start" => {
+                if !self.island.config.voice {
+                    return "error: voice input is off (island-shell set voice on)".into();
+                }
+                if self.island.auth_active() {
+                    return "error: Touch ID is asking".into();
+                }
+                if self.island.voice.wants_keyboard() {
+                    return "ok".into();
+                }
+                // menus and sheets fold first; the launcher stays and takes
+                // the text
+                if self.island.launcher.is_none() {
+                    self.island.bar.close_menu(now);
+                    self.island.close_quick_menu(now);
+                    self.island.close_activity_panel(now);
+                }
+                let id = self.island.voice.start(now);
+                if self.keyboard_in {
+                    // already ours (the launcher): no enter will come
+                    self.island.voice.focus_seen();
+                }
+                let (device, idle) = (self.island.config.voice_device.clone(), self.island.config.voice_idle_unload);
+                self.voice.configure(&device, idle);
+                match self.voice.send(Cmd::Start(id)) {
+                    Ok(()) => {}
+                    Err(e) if e == "setup" => self.island.voice.finish(
+                        Outcome::Failed(format!("Голос не установлен: {}", crate::voice_worker::setup_hint())), now),
+                    Err(e) => self.island.voice.finish(Outcome::Failed(e), now),
+                }
+                if self.island.launcher.is_none() {
+                    self.island.live_activity(activity::Event::Voice, now);
+                }
+                self.after_change();
+                "ok".into()
+            }
+            "stop" => {
+                self.voice_release(now);
+                "ok".into()
+            }
+            "cancel" => {
+                self.voice_cancel(now);
+                "ok".into()
+            }
+            _ => "error: expected start, stop or cancel".into(),
+        }
+    }
+
+    /// The Copilot key came up.
+    fn voice_release(&mut self, now: Time) {
+        use crate::voice::Release;
+        match self.island.voice.released(now) {
+            Release::Tap => {
+                let id = self.island.voice.id();
+                let _ = self.voice.send(crate::voice_worker::Cmd::Cancel(id));
+            }
+            Release::Stop(id) => self.voice_stop(id, now),
+            Release::Ignored => {}
+        }
+        self.after_change();
+    }
+
+    fn voice_stop(&mut self, id: u64, now: Time) {
+        if let Err(e) = self.voice.send(crate::voice_worker::Cmd::Stop(id)) {
+            self.island.voice.finish(crate::voice::Outcome::Failed(e), now);
+        }
+    }
+
+    fn voice_cancel(&mut self, now: Time) {
+        let id = self.island.voice.id();
+        if self.island.voice.active() {
+            let _ = self.voice.send(crate::voice_worker::Cmd::Cancel(id));
+        }
+        self.island.voice.cancel(now);
+        self.after_change();
+    }
+
+    /// A hold running out of time (no keyboard, or a minute long).
+    fn voice_check(&mut self, now: Time) {
+        use crate::voice::Release;
+        match self.island.voice.check(now) {
+            Some(Release::Tap) => {
+                let id = self.island.voice.id();
+                let _ = self.voice.send(crate::voice_worker::Cmd::Cancel(id));
+            }
+            Some(Release::Stop(id)) => self.voice_stop(id, now),
+            _ => {}
+        }
+    }
+
+    fn voice_event(&mut self, event: crate::voice_worker::Event) {
+        use crate::voice::{Outcome, Phase};
+        use crate::voice_worker::Event;
+        let now = self.frame_time();
+        match event {
+            Event::Level { id, rms } => self.island.voice.level(id, rms, now),
+            Event::State { loading, first, device } => {
+                let cpu = !loading && device == "CPU" && self.island.config.voice_device != "CPU";
+                self.island.voice.state(loading, first, cpu);
+            }
+            Event::Text { id, text, .. } => {
+                if self.island.voice.recognised(id, now) {
+                    self.voice_heard(text, now);
+                }
+            }
+            Event::Error { id: Some(id), reason } => {
+                if self.island.voice.recognised(id, now) {
+                    let reason = if reason == "empty" { "Не расслышал".to_string() } else { reason };
+                    self.island.voice.finish(Outcome::Failed(reason), now);
+                }
+            }
+            Event::Error { id: None, reason } => eprintln!("island-shell: voice: {reason}"),
+            Event::Exited => {
+                if matches!(self.island.voice.phase(), Phase::Listening | Phase::Recognising) {
+                    self.island.voice.finish(Outcome::Failed("Голосовой помощник завершился".into()), now);
+                }
+            }
+            Event::TypeFailed(reason) => self.island.voice.finish(Outcome::Failed(reason), now),
+        }
+        self.after_change();
+    }
+
+    /// What was said, for the request being waited on.
+    fn voice_heard(&mut self, text: String, now: Time) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            self.island.voice.finish(crate::voice::Outcome::Failed("Не расслышал".into()), now);
+            return;
+        }
+        if let Some((intent, until)) = self.voice_confirm.take() {
+            if now <= until && is_yes(&text) {
+                self.voice_run(intent, &text, now, true);
+                return;
+            }
+        }
+        let apps = self.island.apps();
+        let intent = crate::voice_intent::interpret(&text, &apps);
+        self.voice_run(intent, &text, now, false);
+    }
+
+    /// A click on the pill's question.
+    fn voice_confirmed(&mut self, now: Time) {
+        if let Some((intent, until)) = self.voice_confirm.take() {
+            if now <= until {
+                self.voice_run(intent, "", now, true);
+            }
+        }
+    }
+
+    /// Do what was asked and show it.
+    fn voice_run(&mut self, intent: crate::voice_intent::Intent, heard: &str, now: Time, confirmed: bool) {
+        use crate::control::Request;
+        use crate::voice::Outcome;
+        use crate::voice_intent::{Intent, Level};
+        let said = heard.trim().trim_end_matches(['.', '!', '?']).to_string();
+        let ran = |symbol: Option<&'static str>, hold: f64| Outcome::Ran { symbol, text: said.clone(), hold };
+        let outcome = match intent {
+            Intent::Timer(arg) => match self.island.timer_command(&arg, now) {
+                Ok(_) => ran(None, 1.0),
+                Err(e) => Outcome::Failed(e),
+            },
+            Intent::Volume(level) => {
+                let current = self.island.controls.volume.unwrap_or(0.5);
+                let value = match level { Level::Set(v) => v, Level::Step(d) => current + d }.clamp(0.0, 1.0);
+                let _ = self.controls.send(Request::Volume(value));
+                ran(Some("speaker"), 1.0)
+            }
+            Intent::Brightness(level) => {
+                let current = self.island.controls.brightness.unwrap_or(0.5);
+                let value = match level { Level::Set(v) => v, Level::Step(d) => current + d }.clamp(0.05, 1.0);
+                let _ = self.controls.send(Request::Brightness(value));
+                ran(Some("sun"), 1.0)
+            }
+            Intent::Mute(mute) => {
+                if self.island.controls.muted != mute {
+                    let _ = self.controls.send(Request::ToggleMute);
+                }
+                ran(Some(if mute { "speaker-muted" } else { "speaker" }), 1.0)
+            }
+            Intent::Player(cmd) => match self.island.song() {
+                Some(song) => {
+                    // «играй» while it plays already: nothing to do
+                    if !(cmd == PlayerCommand::PlayPause && song.playing()) {
+                        dbus::control(&song.now.bus_name, &song.now.track_id, cmd);
+                    }
+                    if matches!(cmd, PlayerCommand::Next | PlayerCommand::Previous) {
+                        self.island.track_streak(cmd == PlayerCommand::Next, now);
+                    }
+                    ran(None, 1.0)
+                }
+                None => Outcome::Failed("Ничего не играет".into()),
+            },
+            Intent::Open(i) => {
+                let apps = self.island.apps();
+                match apps.get(i) {
+                    Some(app) => {
+                        crate::apps::launch(app);
+                        Outcome::Ran { symbol: None, text: app.name.clone(), hold: 1.0 }
+                    }
+                    None => Outcome::Failed("Приложение пропало".into()),
+                }
+            }
+            Intent::NotFound(name) => Outcome::Failed(format!("Не нашёл «{name}»")),
+            Intent::Radio(kind, on) => {
+                crate::network::spawn(kind, crate::network::Action::Power(on), crate::network::Job {
+                    // no sheet listens to this session
+                    session: u64::MAX,
+                    request: 0,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    tx: self.network_tx.clone(),
+                });
+                ran(matches!(kind, crate::network::Kind::Bluetooth).then_some("bluetooth"), 1.0)
+            }
+            Intent::Dnd(enabled) => {
+                self.island.set_dnd(enabled, now);
+                self.notification_dnd.store(enabled, Ordering::Relaxed);
+                ran(None, 1.0)
+            }
+            Intent::Screenshot => {
+                // the pill folds out of the picture first
+                crate::recorder::screenshot(Duration::from_millis(900));
+                ran(Some("screenshot"), 0.3)
+            }
+            Intent::Record(on) => {
+                if self.island.recording_active() != on {
+                    let _ = self.island.toggle_recording(now);
+                }
+                ran(Some("record"), 0.3)
+            }
+            Intent::Note { pad, text, plain } => {
+                self.island.notes.append(pad.as_deref(), &text, &plain, now);
+                Outcome::Ran { symbol: Some("folder"), text: format!("Заметка: {text}"), hold: 1.4 }
+            }
+            Intent::Calc(query) => match crate::calc::answer(&query) {
+                Some(answer) => Outcome::Ran { symbol: None, text: format!("{} {}", answer.detail, answer.shown), hold: 3.0 },
+                None => Outcome::Failed("Не посчитать".into()),
+            },
+            Intent::Lock => {
+                self.island.close_quick_menu(now);
+                self.switch_off_then(Request::Lock, now);
+                ran(Some("lock"), 0.3)
+            }
+            Intent::Sleep => {
+                self.island.close_quick_menu(now);
+                self.switch_off_then(Request::Suspend, now);
+                ran(Some("sleep"), 0.3)
+            }
+            Intent::Logout if confirmed => {
+                let _ = self.controls.send(Request::Logout);
+                Outcome::Ran { symbol: Some("logout"), text: "Выход из сеанса".into(), hold: 0.6 }
+            }
+            Intent::Logout => {
+                self.voice_confirm = Some((Intent::Logout, now + 5.0));
+                Outcome::Confirm("Выйти из сеанса?".into())
+            }
+            Intent::Type(text) => {
+                let text = crate::voice_intent::polish_with(&text, &self.voice_words);
+                match crate::voice_type::route(self.island.launcher.is_some()) {
+                    crate::voice_type::Route::Launcher => {
+                        if let Some(l) = self.island.launcher.as_mut() {
+                            l.push(&text, now);
+                        }
+                    }
+                    crate::voice_type::Route::Window => {
+                        let tx = self.voice_tx.clone();
+                        // the keyboard goes back to the window first
+                        crate::voice_type::type_text(text.clone(), None, Duration::from_millis(120), move |result| {
+                            if let Err(reason) = result {
+                                let _ = tx.send(crate::voice_worker::Event::TypeFailed(reason));
+                            }
+                        });
+                    }
+                }
+                Outcome::Typed(text)
+            }
+        };
+        self.island.voice.finish(outcome, now);
+    }
+}
+
 impl CompositorHandler for App {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _factor: i32) {
         // integer scale from wl_output: the fractional protocol supersedes it
@@ -2772,6 +3108,12 @@ impl App {
                     let now = self.clock.predict(false);
                     // the closed island may be taken in the hand: what the
                     // press means waits for the release
+                    // a click on voice input's question answers it
+                    if button == BTN_LEFT && self.island.voice_click(event.position.0, event.position.1) {
+                        self.voice_confirmed(now);
+                        changed = true;
+                        continue;
+                    }
                     if button == BTN_LEFT && !self.tug_replay && self.island.tug_press(event.position.0, event.position.1, now) {
                         self.tug_click = Some(event.clone());
                         changed = true;
@@ -3402,9 +3744,20 @@ impl App {
 }
 
 impl KeyboardHandler for App {
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {
+        self.keyboard_in = true;
+        // a voice hold sees the key come up from now on (the modifiers
+        // follow this event)
+        self.island.voice.focus_seen();
+    }
 
     fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {
+        self.keyboard_in = false;
+        // the keyboard was taken away mid-hold: take it as the release
+        if self.island.voice.holding() {
+            let now = self.frame_time();
+            self.voice_release(now);
+        }
         // the compositor took the keyboard away (another window, a lock):
         // the launcher has no business staying open without it
         let now = self.frame_time();
@@ -3415,10 +3768,22 @@ impl KeyboardHandler for App {
     }
 
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        // while the Copilot key is held, Escape calls it off; other keys
+        // are not the launcher's
+        if self.island.voice.wants_keyboard() {
+            if event.keysym == Keysym::Escape {
+                let now = self.frame_time();
+                self.voice_cancel(now);
+            }
+            return;
+        }
         self.launcher_key(&event);
     }
 
     fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        if self.island.voice.wants_keyboard() {
+            return;
+        }
         self.launcher_key(&event);
     }
 
@@ -3426,6 +3791,11 @@ impl KeyboardHandler for App {
 
     fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, modifiers: Modifiers, _: RawModifiers, _: u32) {
         self.modifiers = modifiers;
+        // the Copilot key is Super+Shift+F23: it is up once either is
+        if self.island.voice.holding() && !(modifiers.shift && modifiers.logo) {
+            let now = self.frame_time();
+            self.voice_release(now);
+        }
     }
 }
 

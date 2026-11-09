@@ -60,6 +60,7 @@ mod touchid;
 mod tray;
 mod voice;
 mod voice_intent;
+mod voice_type;
 mod voice_worker;
 #[cfg(test)]
 mod golden;

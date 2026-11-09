@@ -147,5 +147,26 @@ class Protocol(unittest.TestCase):
         self.assertTrue(h.of("state")[0]["first"])
 
 
+class Serving(unittest.TestCase):
+    def test_two_lines_written_at_once_are_both_handled_at_once(self):
+        import io
+        import threading
+        import time
+
+        r, w = os.pipe()
+        h = Harness()
+        stream = io.open(r, "r", encoding="utf-8")
+        done = threading.Event()
+        t = threading.Thread(target=lambda: (island_ai.serve(h.helper, stream), done.set()), daemon=True)
+        t.start()
+        os.write(w, b'{"cmd":"config","device":"NPU","idle_unload":300}\n{"cmd":"start","id":1}\n')
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline and not h.captures:
+            time.sleep(0.01)
+        self.assertEqual(len(h.captures), 1, "the start line waited behind the config line")
+        os.close(w)
+        self.assertTrue(done.wait(2), "serve returns when stdin closes")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -507,6 +507,58 @@ Motion quality:
   pill and the panel) and a velocity-dependent stretch (`liquid`);
 - damage and opaque regions are reported per frame.
 
+## Voice input
+
+Hold the Copilot key (on the ThinkBook it sends Super+Shift+F23), speak,
+let go. The island swells into a pill with a live waveform while the
+frame's edge light walks through Apple Intelligence's hues; on release the
+phrase is recognised locally by Parakeet TDT 0.6B v3 (Russian, English and
+22 more languages, CC-BY-4.0) with its encoder on the Intel NPU — ~0.2 s
+for a phrase, ~11 W on battery against ~16 W on the CPU — and then either
+runs as a command or is typed into the window that had the keyboard
+(`wtype`; if that fails, the clipboard and a paste chord, the old clipboard
+put back). With the launcher open, the text goes into its search field.
+Nothing leaves the machine. A tap (under 0.3 s) does nothing; Escape during
+the hold calls it off; a hold stops by itself after a minute.
+
+A command must be the whole phrase («пожалуйста» and «ну» aside), so
+dictation that merely starts like one is typed; «напечатай …» always types.
+What it understands (numbers as words or digits):
+
+- timer: «таймер на десять минут», «таймер на полтора часа», «помодоро»,
+  «секундомер», «стоп таймер», «поставь таймер на паузу», «продолжи таймер»;
+- sound and light: «громкость тридцать», «громче» / «тише», «выключи звук» /
+  «включи звук», «яркость на максимум», «ярче» / «темнее»;
+- music: «пауза», «играй», «дальше» / «следующий трек», «назад»;
+- applications: «открой Firefox», «запусти телеграм» (an unknown name is
+  reported, not typed);
+- «включи / выключи вай-фай», «… блютуз», «не беспокоить» / «выключи не беспокоить»;
+- «скриншот», «запиши экран» / «останови запись»;
+- notes: «заметка: купить молоко» goes to the pad «Входящие»
+  (`~/Documents/notes/Входящие.md`), «заметка в покупки: хлеб» to the pad
+  of that name;
+- «сколько будет двадцать три умножить на семь» answers like the launcher;
+- «заблокируй», «спящий режим»; «выйти из сеанса» asks first — say «да» on
+  the next hold or click the pill within 5 s;
+- English equivalents: «open Telegram», «volume thirty», «next», «set a
+  timer for five minutes».
+
+Parakeet spells English terms inside Russian speech in Cyrillic; typed
+text gets the common ones back (Firefox, Wi-Fi, Bluetooth, GitHub, README,
+Telegram, Wayland), and `~/.config/island-shell/voice-words.txt` adds your
+own as `слово = Replacement` lines (read at start).
+
+Setup: `sudo sh scripts/06-npu.sh` (the NPU's user-space driver, the
+`render` group, `wtype`; log in again), then `sh scripts/voice-setup.sh` (a
+venv with OpenVINO under `~/.local/share/island-shell/ai/`, the model in
+`~/.cache/island-shell/models/`, one compile so the first hold is quick) and
+the key binding — niri: `Mod+Shift+XF86TouchpadOff repeat=false { spawn
+"island-shell" "voice" "start"; }`, sway: `bindsym --no-repeat
+$mod+Shift+XF86TouchpadOff exec island-shell voice start`. The helper
+(`ai/island_ai.py`) is started by the island on the first hold and keeps the
+model ~5 minutes after the last one; without the NPU it falls back to the
+CPU and the pill says «CPU».
+
 ## Performance
 
 Desktop entries are scanned on a worker and retained between launcher
@@ -602,6 +654,9 @@ at the beginning of a line or as a separate word), read at start;
     edge_light = on       # light along the screen's edges (notifications, Touch ID)
     ambilight = off       # music lights the bottom edge in the cover's colour
     bar = on              # Waybar's row in the island's corner drops (off: run Waybar again)
+    voice = on            # hold the Copilot key and speak (see "Voice input")
+    voice_device = NPU    # where speech is recognised: NPU, CPU, GPU or auto
+    voice_idle_unload = 300   # seconds unused before the speech model leaves memory
 
 Without `clock` the closed island rests as a short black capsule (150 px), and
 a right click on any free part of it opens the calendar. Its activities then
@@ -718,6 +773,11 @@ while the compact island remains hidden.
     src/calc.rs     the launcher's answers: arithmetic, units, currencies
     src/clipboard.rs  wl-copy and the cliphist history for "clip:"
     src/recorder.rs wf-recorder: start, stop (SIGINT), the first frame
+    src/voice.rs    voice input's hold, its pill and the frame's glow
+    src/voice_intent.rs  what a phrase asks for: commands, numbers, typed terms
+    src/voice_worker.rs  the voice helper process seen from the island
+    src/voice_type.rs    typing into the focused window (wtype, the clipboard)
+    ai/island_ai.py the voice helper: microphone, Parakeet on the NPU
     src/weather.rs  open-meteo forecast for the calendar, sky symbols
     nvim/           the companion plugin (lua/island.lua), a lazy.nvim `dir`
     scripts/        install.sh, island-cmd.sh (the sway bindings' entry)

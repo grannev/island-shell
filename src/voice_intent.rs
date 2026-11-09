@@ -553,6 +553,7 @@ pub fn polish_with(text: &str, extra: &[(String, String)]) -> String {
 }
 
 /// `polish_with` and the built-in table only.
+#[cfg(test)]
 pub fn polish(text: &str) -> String {
     polish_with(text, &[])
 }
