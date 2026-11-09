@@ -26,9 +26,21 @@ fprintd (D-Bus), MPRIS players (D-Bus), cava (raw output) or an own FFT on
 a PipeWire capture, dunst (or an own org.freedesktop.Notifications).
 
 ## Environment (fixed facts)
-- Debian 13, SwayFX 0.5.1 (built from ~/.local/src/swayfx, patched), output
-  eDP-1 2256x1504 @ scale 1.5 → 1504x1002 logical. Fractional scale: the
-  island must render crisply at 1.5 (glyphs on whole output pixels).
+- Since 2026-11-09 a Lenovo ThinkBook X (21NW), fresh Debian 13: output
+  eDP-1 2880x1920 @ scale 1.75 → 1646x1097 logical; the island must render
+  crisply at fractional scales (glyphs on whole output pixels). The session
+  is niri 26.04 (`startniri`); SwayFX is not installed on this machine, but
+  sway support stays. No touchscreen (ELAN touchpad), Goodix MOC fingerprint
+  reader (27c6:6512, works with Debian's fprintd), Intel Wi-Fi under
+  NetworkManager, a Windows partition beside Debian. Setting up a fresh
+  install: `scripts/05-new-laptop.sh` (hands Wi-Fi from the installer's
+  ifupdown stanza to NetworkManager, else the Wi-Fi sheet finds nothing;
+  fonts; fprintd, swaylock, evince, wvkbd). hyprlock is not built here yet,
+  so lock.sh falls back to swaylock.
+- The previous laptop (until 2026-11-09) was an X1 Titanium: SwayFX 0.5.1
+  (built from ~/.local/src/swayfx, patched), 2256x1504 @ scale 1.5 →
+  1504x1002 logical, touchscreen. Tests and golden scenes still render at
+  1.5.
 - The main Waybar is retired (2026-10-31): the island draws its row
   itself (`src/bar.rs`, config `bar = on`; the sway `bar {}` block is
   commented out with a note on going back). Inventory and plan:
@@ -40,7 +52,11 @@ a PipeWire capture, dunst (or an own org.freedesktop.Notifications).
   U+1002A5/A7/A9, mute U+1002A3 (right-facing, not the RTL U+10063A), keyboard.fill U+100E91, battery
   U+1006EA/E9/100EB6/EB8/1006E8, bolt U+10088B, ellipsis U+100360, wifi
   U+100647, magnifyingglass U+1002AB). Nerd-font glyphs used for Touch ID:
-  fingerprint U+F0237, check U+F05E0, cross U+F0159 (JetBrainsMono Nerd).
+  fingerprint U+F0237, check U+F05E0, cross U+F0159 (JetBrainsMono Nerd, in
+  ~/.local/share/fonts/JetBrainsMonoNerd). SF Pro comes from Apple's
+  SF-Pro.dmg; Segoe UI (GTK, dunst, fuzzel) from the Windows partition's
+  Windows/Fonts (both by `scripts/05-new-laptop.sh`). Without SF Pro the
+  golden picture tests fail on text.
 - The user cannot run sudo from the agent: root steps go into numbered
   scripts the user runs. Runtime scripts: no Python (sh/bash/gawk only);
   Python is fine for one-off build tools. Prefer existing tools over
@@ -173,7 +189,7 @@ pauses/resumes, right click opens the page, and Escape closes it.
 `island-shell timer` opens the same page. The ruler's ticks and the timer's end
 are sounds synthesized in `src/sound.rs` (the end: one soft low chime, G4 then
 D5, played once; `pw-play` on a worker; config `timer_sound`): the
-X1 Titanium's Sensel touchpad has no HID haptics page, so Vorssaint's haptic
+previous laptop's (X1 Titanium) Sensel touchpad has no HID haptics page, so Vorssaint's haptic
 ticks cannot be reproduced on it. The main Waybar has no timer, Wi-Fi or Bluetooth buttons, and its
 ⋯ drawer contains only disk, CPU and memory. `src/connections.rs` owns native connection sheets and their
 motion; `src/network.rs` owns asynchronous NetworkManager and BlueZ operations.
@@ -194,7 +210,7 @@ stay usable while a sheet is open; its offset comes from sway IPC
 The island's surface covers the whole output (input only over the box): the
 island is one drop of a black frame beyond the screen's edges, of which only
 the corners show (`src/bezel.rs`, config `screen_corners`, 16 px measured off
-the lid). The four corner squares are wiped and the corners painted over
+the previous laptop's lid, not yet re-measured on the ThinkBook). The four corner squares are wiped and the corners painted over
 everything every frame (never `Clear` inside them: what lights the screen
 inside the arc — edge light, the curtain — must stay), and edge light follows
 the arc in the corners (a radial falloff from the arc meeting the straight
@@ -310,7 +326,9 @@ green and a bolt while charging). A drop can be pulled down like the island
 (`Bar::tug_press/tug_to/tug_release`, left presses on it act on release; a
 pull jumps back on jelly and ripples the edge; under niri, `Bar::overview`,
 the left drop gives to 44 px and a pull past 20 px asks for niri's overview,
-`Bar::take_overview`). niri itself is patched (2026-11-01, branch `island-touch-gestures` in
+`Bar::take_overview`). niri itself was patched on the previous laptop (the ThinkBook's
+~/.local/src/niri is plain v26.04 with no branch: it has no touchscreen)
+(2026-11-01, branch `island-touch-gestures` in
 ~/.local/src/niri on v26.04, `src/input/touch_gesture_grab.rs`, built into
 ~/.local/bin/niri which shadows /usr/local/bin): two fingers on a window
 moving together resize it from the nearest corner (a pinch stays the
@@ -320,7 +338,7 @@ workspaces like the touchpad, resting 300 ms then moving drag the window;
 a window going floating shrinks to 75 % of its tiled size. The gesture grab
 replaces smithay's implicit TouchDownGrab (a finger down always leaves one).
 Rebase the branch when niri updates (its floating tests carry the new sizes).
-Tablet mode under niri: switch-events run
+Tablet mode under niri (the previous laptop; not set up on the ThinkBook): switch-events run
 ~/.config/niri/scripts/tablet-mode.sh (autorotate + lisgd; no automatic
 on-screen keyboard), root step scripts/04-install-tablet-tools.sh. The bar holds state
 and returns `bar::Action`s; it does no I/O. The tray (`src/tray.rs`): the
