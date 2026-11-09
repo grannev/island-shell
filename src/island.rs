@@ -3844,7 +3844,10 @@ impl Island {
         // out quickly, its mask kept as it was rather than rebuilt for a
         // growing sheet
         let line_only = self.collapsed() && (tugged || y1 - dy <= line_h + 0.5);
-        self.rim_shown.set(if line_only { 1.0 } else { 0.0 }, now);
+        // going up into the edge, the closed line's rim follows the box
+        // (rebuilt as it moves and spreads) while it fades
+        let going = self.collapsed() && self.is_hidden();
+        self.rim_shown.set(if line_only && !going { 1.0 } else { 0.0 }, now);
         let shown = self.rim_shown.value(now).clamp(0.0, 1.0);
         let halo: Vec<_> = self.halo(now).into_iter().map(|(c, k)| (c, k * shown)).filter(|h| h.1 > 0.004).collect();
         if !halo.is_empty() && (line_only || self.rim_cache.is_some()) {
@@ -3856,7 +3859,7 @@ impl Island {
             } else {
                 (None, x0, x1, dy, FILLET)
             };
-            self.draw_rim(cr, renderer.scale(), shear, (gx0, gx1, gtop, y1), r, gfillet, &halo, line_only);
+            self.draw_rim(cr, renderer.scale(), shear, (gx0, gx1, gtop, y1), r, gfillet, &halo, line_only || going);
         }
 
         self.tug_top = None;
@@ -3888,14 +3891,26 @@ impl Island {
             cr.set_source_rgba(0.42, 0.015, 0.02, 0.82 * pill_alpha_of(q));
             let _ = cr.fill();
         }
-        // a critical notification puts a breathing rim around the pill
+        // a critical notification puts a breathing rim around the pill: up
+        // its sides and round its bottom, fading out up the fillets as the
+        // island's own rim light does (never along the screen's top edge,
+        // and inside the island's bounds, so nothing is left behind)
         if let Some(n) = self.notice.as_ref().filter(|n| n.note.critical) {
             let c = icons::accent(n.note.kind);
             let breathe = 0.45 + 0.35 * (0.5 - 0.5 * (2.0 * std::f64::consts::PI * (now - n.since) / 1.1).cos());
+            let a = breathe * pill_alpha_of(q);
+            let top = edge.min(dy).max(0.0);
+            let fade = cairo::LinearGradient::new(0.0, top, 0.0, top + FILLET + 4.0);
+            fade.add_color_stop_rgba(0.0, c.0, c.1, c.2, 0.0);
+            fade.add_color_stop_rgba(1.0, c.0, c.1, c.2, a);
+            cr.save().unwrap();
+            cr.rectangle(x0 - FILLET, top, x1 - x0 + 2.0 * FILLET, y1 - top);
+            cr.clip();
             self.trace_notch(cr, x0 + 0.75, x1 - 0.75, dy, y1 - 0.75, r);
             cr.set_line_width(1.5);
-            cr.set_source_rgba(c.0, c.1, c.2, breathe * pill_alpha_of(q));
+            let _ = cr.set_source(&fade);
             let _ = cr.stroke();
+            cr.restore().unwrap();
         }
         // the floating buttons drip out of the sides of an open page
         let float_k = self.floats.value(now);
@@ -4438,10 +4453,14 @@ impl Island {
         cr.restore().unwrap();
 
         let top = edge.min(dy).max(0.0);
-        let mut bounds = Rect { x: x0 - FILLET, y: top, w: x1 - x0 + 2.0 * FILLET, h: y1 - top };
+        // the fillets with their smoothing, and the short run along the edge
+        // beyond them (`drop::notch`)
+        let spread = (self.config.smoothing + 1.0) * FILLET + 4.0;
+        let mut bounds = Rect { x: x0 - spread, y: top, w: x1 - x0 + 2.0 * spread, h: y1 - top };
         if !halo.is_empty() {
             // the rim's light reaches out round it
-            let reach = crate::outline::DEPTH + (self.config.smoothing + 1.0) * FILLET + 4.0;
+            // (beyond the fillets, which `bounds` already spans)
+            let reach = crate::outline::DEPTH + 2.0;
             bounds.x -= reach;
             bounds.w += 2.0 * reach;
             bounds.h += crate::outline::DEPTH + 4.0;
@@ -5645,7 +5664,9 @@ impl Island {
         // the bar's drops
         // (not while tugged: leaning and drawn out, it is no box; the light
         // then runs along the top under it, and the black covers it)
-        self.edge.set_island(self.box_geom.filter(|_| (!self.hidden.any() || self.pill.state(now).x > 0.05) && self.tug_top.is_none()));
+        // (hiding too: it follows the box up into the edge rather than
+        // jumping to the straight top the moment the island starts to go)
+        self.edge.set_island(self.box_geom.filter(|_| self.tug_top.is_none()));
         self.edge.set_drops(if self.config.bar { self.bar.drop_sizes() } else { [None, None] });
         // Touch ID breathes round the screen while it waits for a finger
         let waiting = matches!(self.auth, Some(Auth::Waiting(_))) && self.config.edge_light;
@@ -5779,7 +5800,8 @@ impl Island {
     /// notifications (purple over blue when both); none while it hides.
     fn halo(&self, now: Time) -> Vec<((f64, f64, f64), f64)> {
         let shown = self.config.compact;
-        let up = self.config.edge_light && !self.is_hidden();
+        // (going into the edge it fades with `rim_shown`, not at once)
+        let up = self.config.edge_light;
         let dnd = if up && shown.dnd { self.dnd_glow.value(now).clamp(0.0, 1.0) } else { 0.0 };
         let unread = if up { self.unread_halo.value(now).clamp(0.0, 1.0) * (1.0 - dnd) } else { 0.0 };
         [(HALO_DND, HALO_STRENGTH * dnd), (HALO_UNREAD, HALO_STRENGTH * unread)].into_iter().filter(|h| h.1 > 0.004).collect()
@@ -8242,5 +8264,209 @@ mod light_look {
             drop(cr);
             out.write_to_png(&mut std::fs::File::create(format!("target/gallery/look-{name}.png")).unwrap()).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod light_leftovers {
+    use super::*;
+
+    /// Frames as the app paints them: the last frame's island and light
+    /// wiped (with the app's 1 px margin), then the light and the island
+    /// drawn again. Returns the canvas and the island's last bounds.
+    fn play(island: &mut Island, from: Time, to: Time, setup: &dyn Fn(&mut Island, Time)) -> (cairo::ImageSurface, Option<Rect>) {
+        let scale = 1.75;
+        let (w, h) = (1646.0, 1097.0);
+        let renderer = Renderer::new(scale);
+        let canvas = cairo::ImageSurface::create(cairo::Format::ARgb32, (w * scale) as i32, (h * scale) as i32).unwrap();
+        let mut stale: Vec<Rect> = Vec::new();
+        let mut last = None;
+        let mut now = from;
+        let mut set = false;
+        while now < to {
+            if !set && now >= from + 1.0 {
+                setup(island, now);
+                set = true;
+            }
+            island.advance(now);
+            let cr = Context::new(&canvas).unwrap();
+            cr.scale(scale, scale);
+            cr.set_operator(cairo::Operator::Clear);
+            for r in &stale {
+                cr.rectangle(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0);
+            }
+            let _ = cr.fill();
+            cr.set_operator(cairo::Operator::Over);
+            let edges = island.draw_edges(&cr, w, h, w / 2.0, now);
+            let frame = island.draw(&cr, &renderer, w / 2.0, now);
+            stale = edges;
+            stale.extend(frame.bounds);
+            last = frame.bounds;
+            now += 1.0 / 60.0;
+        }
+        (canvas, last)
+    }
+
+    /// Lit pixels left outside the island once everything has settled.
+    fn leftovers(canvas: &mut cairo::ImageSurface, island: Option<Rect>) -> Vec<(usize, usize, u32)> {
+        let scale = 1.75;
+        let stride = canvas.stride() as usize;
+        let (cw, ch) = (canvas.width() as usize, canvas.height() as usize);
+        let data = canvas.data().unwrap();
+        let mut out = Vec::new();
+        for y in 0..ch {
+            for x in 0..cw {
+                let inside = island.is_some_and(|r| {
+                    let (lx, ly) = (x as f64 / scale, y as f64 / scale);
+                    lx >= r.x - 2.0 && lx <= r.x + r.w + 2.0 && ly <= r.y + r.h + 2.0
+                });
+                let px = u32::from_ne_bytes(data[y * stride + x * 4..y * stride + x * 4 + 4].try_into().unwrap());
+                if px != 0 && !inside {
+                    out.push((x, y, px));
+                }
+            }
+        }
+        out
+    }
+
+    /// Lit (coloured, not black) pixels below the line's bottom.
+    fn glow_below(canvas: &mut cairo::ImageSurface) -> usize {
+        let stride = canvas.stride() as usize;
+        let (cw, ch) = (canvas.width() as usize, canvas.height() as usize);
+        let data = canvas.data().unwrap();
+        let mut n = 0;
+        for y in 0..ch.min(200) {
+            for x in 0..cw {
+                let px = &data[y * stride + x * 4..y * stride + x * 4 + 4];
+                if px[0].max(px[1]).max(px[2]) > 8 && px[3] < 250 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn hiding_fades_the_rim_and_leaves_nothing_behind() {
+        let scale = 1.75;
+        let (w, h) = (1646.0, 1097.0);
+        let renderer = Renderer::new(scale);
+        let mut island = tests::gallery_island_pub();
+        island.config.compact.mascot = false;
+        let mut note = crate::notify::fabricate("Telegram", "Hi", "");
+        note.id = 7;
+        island.center.upsert(note, 9.0);
+        let mut canvas = cairo::ImageSurface::create(cairo::Format::ARgb32, (w * scale) as i32, (h * scale) as i32).unwrap();
+        let mut stale: Vec<Rect> = Vec::new();
+        let mut lit = Vec::new();
+        let mut now = 9.0;
+        let mut hidden = false;
+        while now < 12.0 {
+            if !hidden && now >= 10.5 {
+                island.hide(now);
+                hidden = true;
+            }
+            island.advance(now);
+            {
+                let cr = Context::new(&canvas).unwrap();
+                cr.scale(scale, scale);
+                cr.set_operator(cairo::Operator::Clear);
+                for r in &stale {
+                    cr.rectangle(r.x - 1.0, r.y - 1.0, r.w + 2.0, r.h + 2.0);
+                }
+                let _ = cr.fill();
+                cr.set_operator(cairo::Operator::Over);
+                let edges = island.draw_edges(&cr, w, h, w / 2.0, now);
+                let frame = island.draw(&cr, &renderer, w / 2.0, now);
+                stale = edges;
+                stale.extend(frame.bounds);
+            }
+            if hidden {
+                lit.push(glow_below(&mut canvas));
+            }
+            now += 1.0 / 60.0;
+        }
+        let before = lit[0];
+        assert!(before > 1000, "the rim is lit before it goes: {before}");
+        // it fades over a few frames rather than going out at once
+        let fading = lit.iter().take_while(|n| **n > 0).count();
+        assert!(fading >= 5, "out within {fading} frames: {:?}", &lit[..12]);
+        assert_eq!(*lit.last().unwrap(), 0, "and it is gone once hidden");
+        let left = leftovers(&mut canvas, None);
+        assert!(left.is_empty(), "{} pixels left behind", left.len());
+    }
+
+    #[test]
+    fn a_critical_notification_leaves_nothing_behind() {
+        let mut island = tests::gallery_island_pub();
+        island.config.compact.mascot = false;
+        island.config.compact.unread = false;
+        let (mut canvas, last) = play(&mut island, 9.0, 18.0, &|i, t| {
+            let mut note = crate::notify::fabricate("critical", "Критично", "Батарея перегрелась");
+            note.id = 3;
+            i.notify(note, t);
+        });
+        let left = leftovers(&mut canvas, last);
+        let (x0, x1) = (left.iter().map(|p| p.0).min().unwrap_or(0), left.iter().map(|p| p.0).max().unwrap_or(0));
+        let (y0, y1) = (left.iter().map(|p| p.1).min().unwrap_or(0), left.iter().map(|p| p.1).max().unwrap_or(0));
+        assert!(left.is_empty(), "{} lit pixels left in x {x0}..{x1} y {y0}..{y1} (device px; island {last:?}), e.g. {:?}", left.len(), &left[..left.len().min(8)]);
+    }
+}
+
+#[cfg(test)]
+mod hide_look {
+    use super::*;
+
+    /// The island with its rim lit (unread) going up into the edge, frame
+    /// by frame, close up: target/gallery/hide-rim.png.
+    #[test]
+    #[ignore = "writes target/gallery/hide-rim.png"]
+    fn hide_rim() {
+        let scale = 1.75;
+        let (w, h) = (1646.0, 1097.0);
+        let renderer = Renderer::new(scale);
+        let mut island = tests::gallery_island_pub();
+        island.config.compact.mascot = false;
+        let mut note = crate::notify::fabricate("Telegram", "Hi", "");
+        note.id = 7;
+        island.center.upsert(note, 9.0);
+        let (cw, ch) = (420.0, 80.0);
+        let shots = [0.0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4];
+        let out = cairo::ImageSurface::create(cairo::Format::Rgb24, (cw * scale) as i32, ((ch * scale + 4.0) * shots.len() as f64) as i32).unwrap();
+        let oc = Context::new(&out).unwrap();
+        let scratch = cairo::ImageSurface::create(cairo::Format::ARgb32, (w * scale) as i32, 400).unwrap();
+        let mut now = 9.0;
+        let mut next = 0;
+        let start = 10.5;
+        island.hide(start);
+        island.show(9.0);
+        while next < shots.len() {
+            if now >= start && now - 1.0 / 60.0 < start { island.hide(now); }
+            island.advance(now);
+            let sc = Context::new(&scratch).unwrap();
+            sc.set_operator(cairo::Operator::Clear);
+            sc.paint().unwrap();
+            sc.set_operator(cairo::Operator::Over);
+            sc.scale(scale, scale);
+            island.draw_edges(&sc, w, h, w / 2.0, now);
+            island.draw(&sc, &renderer, w / 2.0, now);
+            drop(sc);
+            if now >= start + shots[next] {
+                oc.save().unwrap();
+                oc.translate(0.0, next as f64 * (ch * scale + 4.0));
+                oc.rectangle(0.0, 0.0, cw * scale, ch * scale);
+                oc.clip();
+                oc.set_source_rgb(0.08, 0.16, 0.20);
+                oc.paint().unwrap();
+                oc.set_source_surface(&scratch, -(w / 2.0 - cw / 2.0) * scale, 0.0).unwrap();
+                oc.paint().unwrap();
+                oc.restore().unwrap();
+                next += 1;
+            }
+            now += 1.0 / 60.0;
+        }
+        drop(oc);
+        std::fs::create_dir_all("target/gallery").unwrap();
+        out.write_to_png(&mut std::fs::File::create("target/gallery/hide-rim.png").unwrap()).unwrap();
     }
 }
