@@ -58,6 +58,7 @@ mod timer_page;
 mod touch;
 mod touchid;
 mod tray;
+mod voice_intent;
 #[cfg(test)]
 mod golden;
 mod weather;

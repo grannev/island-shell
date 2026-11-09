@@ -47,7 +47,7 @@ pub enum Event {
     Unlocked,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PlayerCommand {
     PlayPause,
     Pause,

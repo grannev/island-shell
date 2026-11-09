@@ -357,6 +357,15 @@ impl Usage {
     }
 }
 
+/// An entry for tests, matched by its name only.
+#[cfg(test)]
+impl App {
+    pub fn fake(name: &str) -> App {
+        App { name: name.into(), subtitle: String::new(), exec: String::new(), terminal: false, icon: None,
+            keys: vec![name.to_lowercase()], uses: 0, id: String::new() }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
