@@ -17,6 +17,8 @@ pub const FOCUS_WAIT: f64 = 0.5;
 const BARS: usize = 24;
 /// How long a bar takes to rise to its level.
 const BAR_EASE: f64 = 0.09;
+/// From one bar to the next, px.
+const BAR_PITCH: f64 = 6.0;
 /// One walk through the glow's hues.
 const GLOW_PERIOD: f64 = 4.0;
 
@@ -267,14 +269,19 @@ impl Voice {
             (Phase::Listening | Phase::Recognising, _) => {
                 crate::menu_style::well(cr, sx, cy, 16.0, Some(orange), alpha * 0.22);
                 crate::quick::mic(cr, sx, cy, false, alpha);
-                self.draw_bars(cr, tx, cy, alpha, now);
+                // the bars sit in the middle of what the caption leaves
+                let mut right = x0 + w - 16.0;
                 if let Some(caption) = &self.caption {
                     let layout = renderer.layout(cr, caption, Font::Tiny);
                     let (_, ext) = layout.pixel_extents();
+                    right -= ext.width() as f64;
                     cr.set_source_rgba(1.0, 1.0, 1.0, 0.6 * alpha);
-                    cr.move_to((x0 + w - 16.0 - ext.width() as f64).round(), (cy - ext.height() as f64 / 2.0).round());
+                    cr.move_to(right.round(), (cy - ext.height() as f64 / 2.0).round());
                     pangocairo::functions::show_layout(cr, &layout);
+                    right -= 10.0;
                 }
+                let span = BARS as f64 * BAR_PITCH;
+                self.draw_bars(cr, (tx + ((right - tx) - span).max(0.0) / 2.0).round(), cy, alpha, now);
             }
             (Phase::Done, Some(Outcome::Ran { symbol, text, .. })) => {
                 let green = crate::edge::SUCCESS_GREEN;
@@ -335,7 +342,7 @@ impl Voice {
                 }
             };
             let half = 2.0 + 13.0 * level;
-            let bx = x + 1.5 + i as f64 * 6.0;
+            let bx = x + 1.5 + i as f64 * BAR_PITCH;
             cr.set_source_rgba(r, g, b, alpha * (0.55 + 0.45 * level));
             cr.move_to(bx, cy - half);
             cr.line_to(bx, cy + half);
