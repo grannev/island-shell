@@ -31,7 +31,7 @@ class FakeCapture:
 class Harness:
     """A helper driven synchronously, recording what it prints."""
 
-    def __init__(self, seconds=1.0, text="привет", fail_on=()):
+    def __init__(self, seconds=1.0, text="привет", fail_on=(), missing=(), crash=False):
         self.events = []
         self.loads = []
         self.seconds = seconds
@@ -42,7 +42,11 @@ class Harness:
             self.loads.append(device)
             if device in fail_on:
                 raise RuntimeError(f"{device} broken")
-            return lambda audio: text
+            def recognise(audio):
+                if crash:
+                    raise RuntimeError("NPU hang-up")
+                return text
+            return recognise
 
         def capture(on_level):
             c = FakeCapture(self.seconds)
@@ -50,7 +54,8 @@ class Harness:
             return c
 
         self.helper = island_ai.Helper(recogniser, capture, self.events.append,
-                                       threaded=False, cache_empty=lambda: False, clock=lambda: self.now)
+                                       threaded=False, cache_empty=lambda: False, clock=lambda: self.now,
+                                       missing=list(missing))
 
     def of(self, kind):
         return [e for e in self.events if e["ev"] == kind]
@@ -147,6 +152,40 @@ class Protocol(unittest.TestCase):
         self.assertTrue(h.of("state")[0]["first"])
 
 
+class Failures(unittest.TestCase):
+    def test_a_recogniser_crash_fails_its_own_request(self):
+        h = Harness(crash=True)
+        h.helper.handle({"cmd": "start", "id": 1})
+        h.helper.handle({"cmd": "stop", "id": 1})
+        errors = h.of("error")
+        self.assertEqual(errors[-1]["id"], 1)
+        self.assertIn("NPU hang-up", errors[-1]["reason"])
+
+    def test_missing_setup_is_reported_per_start(self):
+        h = Harness(missing=["model"])
+        h.helper.handle({"cmd": "start", "id": 1})
+        self.assertEqual(h.captures, [])
+        self.assertEqual(h.of("error")[-1], {"ev": "error", "id": 1, "reason": "setup:model"})
+
+    def test_a_forgotten_capture_ends_by_itself(self):
+        h = Harness()
+        h.helper.handle({"cmd": "start", "id": 1})
+        h.now += 69
+        h.helper.tick()
+        self.assertFalse(h.captures[0].cancelled)
+        h.now += 2
+        h.helper.tick()
+        self.assertTrue(h.captures[0].cancelled)
+        self.assertEqual(h.of("error")[-1], {"ev": "error", "id": 1, "reason": "timeout"})
+        h.helper.handle({"cmd": "stop", "id": 1})
+        self.assertEqual(h.of("text"), [])
+
+    def test_preflight_names_what_is_missing(self):
+        missing = island_ai.preflight(models="/nonexistent/model", which=lambda name: None)
+        self.assertIn("model", missing)
+        self.assertIn("pw-record", missing)
+
+
 class Serving(unittest.TestCase):
     def test_two_lines_written_at_once_are_both_handled_at_once(self):
         import io
@@ -166,6 +205,27 @@ class Serving(unittest.TestCase):
         self.assertEqual(len(h.captures), 1, "the start line waited behind the config line")
         os.close(w)
         self.assertTrue(done.wait(2), "serve returns when stdin closes")
+
+    def test_an_unexpected_exception_does_not_end_serving(self):
+        import io
+        import threading
+        import time
+
+        r, w = os.pipe()
+        h = Harness()
+
+        def boom(on_level):
+            raise FileNotFoundError("pw-record")
+
+        h.helper.capture_factory = boom
+        stream = io.open(r, "r", encoding="utf-8")
+        t = threading.Thread(target=lambda: island_ai.serve(h.helper, stream), daemon=True)
+        t.start()
+        os.write(w, b'{"cmd":"start","id":1}\n')
+        time.sleep(0.2)
+        self.assertTrue(t.is_alive())
+        self.assertIn("pw-record", h.of("error")[-1]["reason"])
+        os.close(w)
 
 
 if __name__ == "__main__":

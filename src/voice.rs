@@ -14,6 +14,11 @@ pub const MAX_HOLD: f64 = 60.0;
 /// The keyboard must reach the island this soon after the press, or the
 /// release could never be seen.
 pub const FOCUS_WAIT: f64 = 0.5;
+/// How long a phrase may take to come back before the helper counts as
+/// hung (it is killed and started afresh).
+pub const RECOGNISE_WAIT: f64 = 20.0;
+/// The same while the NPU compiles the model for the first time.
+pub const FIRST_COMPILE_WAIT: f64 = 120.0;
 const BARS: usize = 24;
 /// How long a bar takes to rise to its level.
 const BAR_EASE: f64 = 0.09;
@@ -41,6 +46,8 @@ pub enum Outcome {
     /// waiting for «да» (or a click) before doing it
     Confirm(String),
     Failed(String),
+    /// something to do first (voice input not set up): what, and how
+    Help { title: String, detail: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,6 +58,8 @@ pub enum Release {
     Stop(u64),
     /// nothing was being held
     Ignored,
+    /// request `id` never came back: the helper is stuck
+    Hung(u64),
 }
 
 pub struct Voice {
@@ -65,11 +74,13 @@ pub struct Voice {
     bars: Vec<(f64, Time)>,
     caption: Option<String>,
     outcome: Option<Outcome>,
+    /// the model is being compiled for the first time
+    first_compile: bool,
 }
 
 impl Default for Voice {
     fn default() -> Self {
-        Voice { id: 0, phase: Phase::Idle, started: 0.0, since: 0.0, focus: false, bars: Vec::new(), caption: None, outcome: None }
+        Voice { id: 0, phase: Phase::Idle, started: 0.0, since: 0.0, focus: false, bars: Vec::new(), caption: None, outcome: None, first_compile: false }
     }
 }
 
@@ -116,9 +127,34 @@ impl Voice {
         Release::Stop(self.id)
     }
 
-    /// Time running out while listening: no keyboard after `FOCUS_WAIT`
-    /// (the release would never be seen), or `MAX_HOLD` reached.
+    /// The island had the keyboard before the press (the launcher): no
+    /// enter will come. `keys_held`: Super and Shift are still down; if
+    /// not, the key came up before the command arrived.
+    pub fn focused_already(&mut self, keys_held: bool, now: Time) -> Release {
+        self.focus_seen();
+        if keys_held { Release::Ignored } else { self.released(now) }
+    }
+
+    /// Typing request `id` failed: shown unless a newer hold has begun.
+    pub fn type_failed(&mut self, id: u64, reason: &str, now: Time) -> bool {
+        if id != self.id || matches!(self.phase, Phase::Listening | Phase::Recognising) {
+            return false;
+        }
+        self.finish(Outcome::Failed(reason.to_string()), now);
+        true
+    }
+
+    fn recognise_wait(&self) -> f64 {
+        if self.first_compile { FIRST_COMPILE_WAIT } else { RECOGNISE_WAIT }
+    }
+
+    /// Time running out: no keyboard after `FOCUS_WAIT` (the release would
+    /// never be seen), `MAX_HOLD` reached, or no answer after the release.
     pub fn check(&mut self, now: Time) -> Option<Release> {
+        if self.phase == Phase::Recognising && now - self.since >= self.recognise_wait() {
+            self.finish(Outcome::Failed("Распознавание не ответило".into()), now);
+            return Some(Release::Hung(self.id));
+        }
         if self.phase != Phase::Listening {
             return None;
         }
@@ -161,6 +197,7 @@ impl Voice {
 
     /// What the helper says about the model.
     pub fn state(&mut self, loading: bool, first: bool, cpu: bool) {
+        self.first_compile = loading && first;
         self.caption = match (loading, first, cpu) {
             (true, true, _) => Some("первая загрузка".into()),
             (true, false, _) => Some("загрузка…".into()),
@@ -180,7 +217,7 @@ impl Voice {
     }
 
     pub fn finish(&mut self, outcome: Outcome, now: Time) {
-        self.phase = if matches!(outcome, Outcome::Failed(_)) { Phase::Failed } else { Phase::Done };
+        self.phase = if matches!(outcome, Outcome::Failed(_) | Outcome::Help { .. }) { Phase::Failed } else { Phase::Done };
         self.since = now;
         self.outcome = Some(outcome);
     }
@@ -211,7 +248,7 @@ impl Voice {
 
     pub fn size(&self) -> (f64, f64) {
         match (&self.phase, &self.outcome) {
-            (Phase::Done, Some(Outcome::Confirm(_))) => (420.0, 92.0),
+            (Phase::Done, Some(Outcome::Confirm(_))) | (_, Some(Outcome::Help { .. })) => (420.0, 92.0),
             (Phase::Done | Phase::Failed, _) => (380.0, 56.0),
             _ => (300.0, 56.0),
         }
@@ -223,6 +260,7 @@ impl Voice {
             Some(Outcome::Typed(_)) => 0.6,
             Some(Outcome::Confirm(_)) => 5.0,
             Some(Outcome::Failed(_)) => 1.4,
+            Some(Outcome::Help { .. }) => 4.0,
             None => 0.0,
         }
     }
@@ -233,6 +271,7 @@ impl Voice {
         match self.phase {
             Phase::Listening if !self.focus => Some(self.started + FOCUS_WAIT),
             Phase::Listening => Some(self.started + MAX_HOLD),
+            Phase::Recognising => Some(self.since + self.recognise_wait()),
             Phase::Done | Phase::Failed => Some(self.since + self.hold()),
             _ => None,
         }
@@ -313,6 +352,20 @@ impl Voice {
                 cr.move_to(x0 + 70.0, cy + 3.0);
                 pangocairo::functions::show_layout(cr, &detail);
             }
+            (Phase::Failed, Some(Outcome::Help { title, detail })) => {
+                let orange = crate::menu_style::ORANGE;
+                let cy = y0 + h / 2.0;
+                crate::menu_style::well(cr, sx + 6.0, cy, 21.0, Some(orange), alpha * 0.22);
+                crate::quick::mic(cr, sx + 6.0, cy, true, alpha);
+                let first = renderer.layout_ellipsized(cr, title, Font::Caption, w - 100.0, 1);
+                cr.set_source_rgba(orange.0, orange.1, orange.2, alpha);
+                cr.move_to(x0 + 70.0, cy - 23.0);
+                pangocairo::functions::show_layout(cr, &first);
+                let second = renderer.layout_ellipsized(cr, detail, Font::Small, w - 100.0, 1);
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.72 * alpha);
+                cr.move_to(x0 + 70.0, cy + 3.0);
+                pangocairo::functions::show_layout(cr, &second);
+            }
             (Phase::Failed, outcome) => {
                 let red = crate::menu_style::RED;
                 let text = match outcome { Some(Outcome::Failed(t)) => t.as_str(), _ => "Не расслышал" };
@@ -382,6 +435,71 @@ fn tick(cr: &Context, cx: f64, cy: f64, rgb: (f64, f64, f64), alpha: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognising_times_out_and_asks_for_a_new_helper() {
+        let mut v = Voice::default();
+        let id = held(&mut v, 0.0);
+        v.released(1.0);
+        assert_eq!(v.deadline(), Some(1.0 + RECOGNISE_WAIT));
+        assert_eq!(v.check(1.0 + RECOGNISE_WAIT - 0.1), None);
+        assert_eq!(v.check(1.0 + RECOGNISE_WAIT + 0.1), Some(Release::Hung(id)));
+        assert_eq!(v.phase(), Phase::Failed);
+    }
+
+    #[test]
+    fn a_first_compile_gets_longer_to_answer() {
+        let mut v = Voice::default();
+        held(&mut v, 0.0);
+        v.state(true, true, false);
+        v.released(1.0);
+        assert_eq!(v.check(1.0 + RECOGNISE_WAIT + 1.0), None);
+        assert_eq!(v.deadline(), Some(1.0 + FIRST_COMPILE_WAIT));
+    }
+
+    #[test]
+    fn a_tap_already_over_when_the_island_had_the_keyboard_is_a_tap() {
+        let mut v = Voice::default();
+        v.start(0.0);
+        assert_eq!(v.focused_already(false, 0.05), Release::Tap);
+        assert_eq!(v.phase(), Phase::Idle);
+        let mut v = Voice::default();
+        v.start(0.0);
+        assert_eq!(v.focused_already(true, 0.05), Release::Ignored);
+        assert!(v.holding());
+    }
+
+    #[test]
+    fn a_late_typing_failure_does_not_touch_a_newer_hold() {
+        let mut v = Voice::default();
+        let first = held(&mut v, 0.0);
+        v.released(1.0);
+        v.recognised(first, 1.2);
+        v.finish(Outcome::Typed("привет".into()), 1.2);
+        let second = held(&mut v, 1.5);
+        assert!(!v.type_failed(first, "wtype", 1.9));
+        assert_eq!(v.phase(), Phase::Listening);
+        assert_eq!(v.released(2.5), Release::Stop(second));
+        // with no newer hold, the failure is shown
+        let mut v = Voice::default();
+        let id = held(&mut v, 0.0);
+        v.released(1.0);
+        v.recognised(id, 1.2);
+        v.finish(Outcome::Typed("привет".into()), 1.2);
+        assert!(v.type_failed(id, "Текст в буфере обмена", 2.0));
+        assert_eq!(v.phase(), Phase::Failed);
+    }
+
+    #[test]
+    fn setup_help_is_two_lines_held_longer() {
+        let mut v = Voice::default();
+        v.start(0.0);
+        v.finish(Outcome::Help { title: "Голос не установлен".into(), detail: "sh scripts/voice-setup.sh".into() }, 0.1);
+        assert_eq!(v.size(), (420.0, 92.0));
+        assert!(!v.over(4.0));
+        assert!(v.over(4.2));
+        assert!(!v.wants_keyboard());
+    }
 
     fn held(v: &mut Voice, at: Time) -> u64 {
         let id = v.start(at);

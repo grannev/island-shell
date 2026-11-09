@@ -38,6 +38,13 @@ fn copy(text: &str) -> bool {
     crate::launch::spawn(&command).and_then(|mut c| c.wait()).is_ok_and(|s| s.success())
 }
 
+/// After the paste chord: whether to put the old clipboard back, and what
+/// to report. A paste that failed leaves the dictation on the clipboard,
+/// so nothing said is lost.
+pub fn after_paste(pasted: bool) -> (bool, Result<(), String>) {
+    if pasted { (true, Ok(())) } else { (false, Err("Текст в буфере обмена: вставьте его".into())) }
+}
+
 fn run(program: &str, args: &[&str]) -> bool {
     Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .status().is_ok_and(|s| s.success())
@@ -62,17 +69,28 @@ pub fn type_text(text: String, app_id: Option<String>, delay: Duration, done: im
         }
         std::thread::sleep(Duration::from_millis(60));
         let pasted = run("wtype", paste_keys(app_id.as_deref()));
-        std::thread::sleep(Duration::from_millis(500));
-        if let Some(previous) = saved {
-            copy(&previous);
+        let (restore, result) = after_paste(pasted);
+        if restore {
+            std::thread::sleep(Duration::from_millis(500));
+            if let Some(previous) = saved {
+                copy(&previous);
+            }
         }
-        done(if pasted { Ok(()) } else { Err("Текст в буфере обмена".into()) })
+        done(result)
     }).ok();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_paste_leaves_the_text_on_the_clipboard() {
+        // pasted: the old clipboard comes back
+        assert_eq!(after_paste(true), (true, Ok(())));
+        // not pasted: the dictation stays where the user can paste it
+        assert_eq!(after_paste(false), (false, Err("Текст в буфере обмена: вставьте его".into())));
+    }
 
     #[test]
     fn the_launcher_takes_the_text_when_open() {

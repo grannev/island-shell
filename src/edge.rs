@@ -124,6 +124,12 @@ impl Edge {
         }
     }
 
+    /// A wave of this kind is running.
+    #[cfg(test)]
+    pub fn pulsing(&self, wave: Wave, now: Time) -> bool {
+        self.pulses.iter().any(|p| p.wave == wave && now >= p.start && now - p.start < wave.duration())
+    }
+
     /// A slow wave is going round (not fading out).
     #[cfg(test)]
     pub fn breathing(&self) -> bool {

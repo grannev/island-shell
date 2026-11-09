@@ -18,22 +18,43 @@ and recognises a second of silence.
 """
 import concurrent.futures
 import glob
+import importlib.util
 import json
 import math
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
 import time
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # reported by preflight(), not a crash
+    np = None
 
 SR = 16000
 MIN_AUDIO = 0.2
 MODELS = os.path.expanduser("~/.cache/island-shell/models/parakeet-tdt-0.6b-v3-ov")
 CACHE = os.path.expanduser("~/.cache/island-shell/ov")
 APP_NAME = "island-voice"
+# a capture nobody stopped ends by itself (the island stops a hold at 60 s)
+CAPTURE_LIMIT = 70.0
+
+
+def preflight(models=MODELS, which=shutil.which):
+    """What this helper cannot work without and does not have."""
+    missing = []
+    if np is None:
+        missing.append("numpy")
+    if importlib.util.find_spec("openvino") is None:
+        missing.append("openvino")
+    if not all(os.path.exists(os.path.join(models, f)) for f in ("parakeet_encoder.xml", "parakeet_encoder.bin")):
+        missing.append("model")
+    if which("pw-record") is None:
+        missing.append("pw-record")
+    return missing
 
 
 def level_of(samples):
@@ -105,7 +126,7 @@ class FileCapture:
 
 class Helper:
     def __init__(self, recogniser_factory, capture_factory, out, threaded=True,
-                 cache_empty=None, clock=time.monotonic):
+                 cache_empty=None, clock=time.monotonic, missing=None):
         self.recogniser_factory = recogniser_factory
         self.capture_factory = capture_factory
         self.out = out
@@ -120,25 +141,29 @@ class Helper:
         self.last_used = clock()
         self.current = None
         self.capture = None
+        self.capture_started = 0.0
+        self.missing = list(missing or [])
         # loading and recognising run one after another, off the stdin loop
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=1) if threaded else None
         self.busy = 0
 
-    def _run(self, fn):
-        if self.pool is None:
-            fn()
-            return
+    def _run(self, fn, ident=None):
+        """Run `fn` after the work before it; a failure is reported for
+        request `ident` (the island waits on it)."""
         self.busy += 1
 
         def wrapped():
             try:
                 fn()
             except Exception as e:  # a worker must never die silently
-                self.out({"ev": "error", "id": None, "reason": str(e)})
+                self.out({"ev": "error", "id": ident, "reason": str(e) or type(e).__name__})
             finally:
                 self.busy -= 1
 
-        self.pool.submit(wrapped)
+        if self.pool is None:
+            wrapped()
+        else:
+            self.pool.submit(wrapped)
 
     def handle(self, msg):
         cmd = msg.get("cmd")
@@ -148,8 +173,13 @@ class Helper:
         elif cmd == "start":
             if self.capture is not None:
                 self.capture.cancel()
+                self.capture = None
+            if self.missing:
+                self.out({"ev": "error", "id": msg["id"], "reason": "setup:" + ",".join(self.missing)})
+                return
             self.current = msg["id"]
             ident = self.current
+            self.capture_started = self.clock()
             self.capture = self.capture_factory(
                 lambda rms: self.out({"ev": "level", "id": ident, "rms": round(rms, 3)}))
             self.last_used = self.clock()
@@ -166,7 +196,7 @@ class Helper:
             if len(audio) < MIN_AUDIO * SR:
                 self.out({"ev": "error", "id": ident, "reason": "empty"})
                 return
-            self._run(lambda: self._recognise(ident, audio))
+            self._run(lambda: self._recognise(ident, audio), ident)
         elif cmd == "cancel":
             if msg.get("id") == self.current and self.capture is not None:
                 self.capture.cancel()
@@ -206,7 +236,12 @@ class Helper:
         self.out({"ev": "text", "id": ident, "text": text, "device": self.loaded_on, "ms": ms})
 
     def tick(self):
-        """Drop the model after idle_unload seconds unused."""
+        """End a forgotten capture; drop the model after idle_unload
+        seconds unused."""
+        if self.capture is not None and self.clock() - self.capture_started > CAPTURE_LIMIT:
+            self.capture.cancel()
+            self.out({"ev": "error", "id": self.current, "reason": "timeout"})
+            self.current, self.capture = None, None
         if (self.recogniser is not None and self.capture is None and self.busy == 0
                 and self.clock() - self.last_used > self.idle_unload):
             self.recogniser = None
@@ -243,7 +278,7 @@ def main():
         print(f"{(time.perf_counter() - t) * 1000:.0f} ms | {text}", flush=True)
         return
 
-    serve(Helper(parakeet_factory, PwCapture, out), sys.stdin)
+    serve(Helper(parakeet_factory, PwCapture, out, missing=preflight()), sys.stdin)
 
 
 def serve(helper, stream):
@@ -270,6 +305,8 @@ def serve(helper, stream):
             helper.handle(json.loads(line))
         except (ValueError, KeyError, TypeError) as e:
             helper.out({"ev": "error", "id": None, "reason": f"bad command: {e}"})
+        except Exception as e:  # pw-record gone, a broken pipe…: keep serving
+            helper.out({"ev": "error", "id": None, "reason": f"{type(e).__name__}: {e}"})
         helper.tick()
     if helper.capture is not None:
         helper.capture.cancel()

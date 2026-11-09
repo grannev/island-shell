@@ -253,6 +253,8 @@ pub struct Notes {
     /// lines spoken while the pads were loading, added once they are in
     queued_appends: Vec<(Option<String>, String, String)>,
     loading: bool,
+    /// the page is showing (its pads in memory are the truth only then)
+    shown: bool,
     pub error: Option<String>,
     /// laid out at the last draw: the tabs' hit rects and the text
     tabs: RefCell<Vec<(Hit, Rect)>>,
@@ -290,6 +292,7 @@ impl Notes {
             pending_appends: 0,
             queued_appends: Vec::new(),
             loading: false,
+            shown: false,
             error: None,
             tabs: RefCell::new(Vec::new()),
             ctx: RefCell::new(None),
@@ -318,6 +321,7 @@ impl Notes {
 
     /// The sheet opens: read the pads (the first time), the caret where it was.
     pub fn open(&mut self, now: Time) {
+        self.shown = true;
         self.opened = now;
         self.typed_at = now;
         self.armed = None;
@@ -330,6 +334,7 @@ impl Notes {
 
     /// The sheet closes: whatever is unsaved goes now; an emptied pad goes away.
     pub fn close(&mut self, now: Time) {
+        self.shown = false;
         self.leave_pad(now);
         self.flush(now, true);
         self.dragging = false;
@@ -437,15 +442,26 @@ impl Notes {
     /// the inbox pad (`plain` then, the whole phrase). Into the pads in
     /// memory when the page has them (they are saved as usual), else
     /// straight to disk on the worker, after any save queued before it.
-    pub fn append(&mut self, pad: Option<&str>, text: &str, plain: &str, now: Time) {
+    /// False when the line could not be queued.
+    pub fn append(&mut self, pad: Option<&str>, text: &str, plain: &str, now: Time) -> bool {
+        // the page is closed: the files may have been edited elsewhere since,
+        // so the copies in memory go (saved first) and are read again later
+        if !self.shown && self.loaded && !self.offline {
+            self.flush(now, true);
+            self.pads.clear();
+            self.loaded = false;
+        }
         if !self.loaded {
             if self.loading {
                 self.queued_appends.push((pad.map(str::to_string), text.to_string(), plain.to_string()));
-            } else if self.worker.request(Job::Append { dir: self.dir.clone(), pad: pad.map(str::to_string),
-                text: text.to_string(), plain: plain.to_string() }) {
+                return true;
+            }
+            let queued = self.worker.request(Job::Append { dir: self.dir.clone(), pad: pad.map(str::to_string),
+                text: text.to_string(), plain: plain.to_string() });
+            if queued {
                 self.pending_appends += 1;
             }
-            return;
+            return queued;
         }
         let named = pad.and_then(|name| self.pads.iter().position(|p| pad_named(&p.path, &p.text, name)));
         let (index, line) = match named {
@@ -467,6 +483,7 @@ impl Notes {
         pad.dirty_at = Some(now);
         self.version += 1;
         self.flush(now, true);
+        true
     }
 
     /// Write every pad whose quiet time is up (all of them when `all`).
@@ -1258,9 +1275,32 @@ mod tests {
     #[test]
     fn append_goes_into_loaded_pads() {
         let mut n = Notes::offline(&["Покупки\nмолоко", "Идеи"], 0.0);
+        n.open(0.0);
         n.append(Some("покупки"), "хлеб", "в покупки хлеб", 1.0);
         assert_eq!(n.pads[0].text, "Покупки\nмолоко\nхлеб\n");
         n.append(None, "мысль", "мысль", 1.0);
         assert!(n.pads.iter().any(|p| p.text == "Входящие\nмысль\n" && p.path.ends_with("Входящие.md")));
     }
+
+    #[test]
+    fn append_after_the_page_closed_keeps_edits_made_elsewhere() {
+        let dir = temp_dir("closed");
+        std::fs::write(dir.join("2026-11-01.md"), "Покупки\nмолоко").unwrap();
+        let mut n = Notes::in_dir(dir.clone());
+        n.open(0.0);
+        for _ in 0..200 {
+            n.drain(0.0);
+            if n.loaded { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(n.loaded);
+        n.close(1.0);
+        settle(&mut n);
+        // edited in Neovim while the page was closed
+        std::fs::write(dir.join("2026-11-01.md"), "Покупки\nмолоко\nсыр\n").unwrap();
+        assert!(n.append(Some("покупки"), "хлеб", "в покупки хлеб", 2.0));
+        settle(&mut n);
+        assert_eq!(std::fs::read_to_string(dir.join("2026-11-01.md")).unwrap(), "Покупки\nмолоко\nсыр\nхлеб\n");
+    }
+
 }

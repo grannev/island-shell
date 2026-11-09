@@ -2533,6 +2533,41 @@ impl Island {
         self.catalog.apps.clone()
     }
 
+    /// Voice input's result: shown in its pill (brought back if it had
+    /// folded), with the frame flashing for a command and shuddering for a
+    /// miss.
+    pub fn voice_finish(&mut self, outcome: crate::voice::Outcome, now: Time) {
+        use crate::voice::Outcome;
+        if self.config.edge_light {
+            match outcome {
+                Outcome::Ran { .. } => self.edge.pulse(crate::edge::Wave::Flash, crate::edge::SUCCESS_GREEN, now),
+                Outcome::Failed(_) | Outcome::Help { .. } => self.edge.pulse(crate::edge::Wave::Shudder, crate::edge::FAILURE_RED, now),
+                _ => {}
+            }
+        }
+        self.voice.finish(outcome, now);
+        self.voice_show(now);
+    }
+
+    /// Typing request `id` failed; false when a newer hold has taken over.
+    pub fn voice_type_failed(&mut self, id: u64, reason: &str, now: Time) -> bool {
+        if !self.voice.type_failed(id, reason, now) {
+            return false;
+        }
+        if self.config.edge_light {
+            self.edge.pulse(crate::edge::Wave::Shudder, crate::edge::FAILURE_RED, now);
+        }
+        self.voice_show(now);
+        true
+    }
+
+    /// The voice pill, unless it is up already (or the launcher has the box).
+    pub fn voice_show(&mut self, now: Time) {
+        if self.launcher.is_none() && !self.activity.as_ref().is_some_and(|a| a.event == activity::Event::Voice) {
+            self.live_activity(activity::Event::Voice, now);
+        }
+    }
+
     /// A click at (`x`, `y`) on the voice pill while it asks a question.
     pub fn voice_click(&self, x: f64, y: f64) -> bool {
         self.voice.confirming() && self.voice_rect.is_some_and(|r| x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h)
@@ -8271,6 +8306,24 @@ mod halo_look {
     fn halo() {
         std::fs::create_dir_all("target/gallery").unwrap();
         halo_image().write_to_png(&mut std::fs::File::create("target/gallery/halo.png").unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_voice_result_lights_the_frame_and_shows_its_pill() {
+        let mut island = tests::gallery_island_pub();
+        let id = island.voice.start(1.0);
+        island.voice.focus_seen();
+        island.voice.released(2.0);
+        island.voice.recognised(id, 2.1);
+        island.voice_finish(crate::voice::Outcome::Ran { symbol: None, text: "Таймер".into(), hold: 1.0 }, 2.1);
+        assert!(island.edge.pulsing(crate::edge::Wave::Flash, 2.2));
+        // a failure after the pill had folded comes back as a pill, and shudders
+        island.advance(3.5);
+        assert!(island.activity.is_none());
+        let id = island.voice.id();
+        assert!(island.voice_type_failed(id, "Текст в буфере обмена", 3.6));
+        assert!(island.activity.as_ref().is_some_and(|a| a.event == activity::Event::Voice));
+        assert!(island.edge.pulsing(crate::edge::Wave::Shudder, 3.7));
     }
 
     #[test]

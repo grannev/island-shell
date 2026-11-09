@@ -16,10 +16,10 @@ pub enum Event {
     Level { id: u64, rms: f64 },
     Text { id: u64, text: String, device: String, ms: u64 },
     Error { id: Option<u64>, reason: String },
-    /// the helper is gone; the next command starts it again
-    Exited,
-    /// typing the text into the window failed (from `voice_type`)
-    TypeFailed(String),
+    /// helper `generation` is gone; the next command starts another
+    Exited(u64),
+    /// typing request `id`'s text into the window failed (from `voice_type`)
+    TypeFailed { id: u64, reason: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,9 +54,15 @@ pub fn parse(line: &str) -> Option<Event> {
     })
 }
 
-/// What to run when voice input is not set up yet.
-pub fn setup_hint() -> &'static str {
-    "sh scripts/voice-setup.sh"
+/// What to run when voice input is not set up yet (with the repository
+/// this island was built from).
+pub fn setup_hint() -> String {
+    let script = format!("{}/scripts/voice-setup.sh", env!("CARGO_MANIFEST_DIR"));
+    let home = std::env::var("HOME").unwrap_or_default();
+    match script.strip_prefix(&home).filter(|_| !home.is_empty()) {
+        Some(rest) => format!("sh ~{rest}"),
+        None => format!("sh {script}"),
+    }
 }
 
 pub struct Worker {
@@ -66,6 +72,8 @@ pub struct Worker {
     stdin: Option<ChildStdin>,
     device: String,
     idle_unload: f64,
+    /// counts helpers started, so a late `Exited` names the one it was about
+    generation: u64,
 }
 
 impl Worker {
@@ -75,7 +83,7 @@ impl Worker {
     }
 
     pub fn with_command(sink: Sink, argv: Vec<OsString>) -> Worker {
-        Worker { argv, sink, child: None, stdin: None, device: "NPU".into(), idle_unload: 300.0 }
+        Worker { argv, sink, child: None, stdin: None, device: "NPU".into(), idle_unload: 300.0, generation: 0 }
     }
 
     /// Write `cmd`, starting the helper first if it is not running.
@@ -97,6 +105,19 @@ impl Worker {
         if self.alive() {
             let line = self.config_line();
             let _ = self.write(&line);
+        }
+    }
+
+    /// The helper running now (or last).
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Kill a helper that stopped answering; the next command starts a new one.
+    pub fn restart(&mut self) {
+        self.stdin = None;
+        if let Some(child) = self.child.take() {
+            reap(child);
         }
     }
 
@@ -123,9 +144,8 @@ impl Worker {
         if self.alive() {
             return Ok(());
         }
-        if let Some(mut old) = self.child.take() {
-            let _ = old.kill();
-            let _ = old.try_wait();
+        if let Some(old) = self.child.take() {
+            reap(old);
         }
         self.stdin = None;
         let installed = self.argv.iter().map(PathBuf::from).filter(|p| p.is_absolute()).all(|p| p.exists());
@@ -138,19 +158,27 @@ impl Worker {
             .spawn().map_err(|e| format!("helper: {e}"))?;
         let stdout = child.stdout.take().ok_or("helper: no stdout")?;
         let sink = self.sink.clone();
+        self.generation += 1;
+        let generation = self.generation;
         std::thread::Builder::new().name("voice-helper".into()).spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if let Some(event) = parse(&line) {
                     sink(event);
                 }
             }
-            sink(Event::Exited);
+            sink(Event::Exited(generation));
         }).map_err(|e| format!("helper: {e}"))?;
         self.stdin = child.stdin.take();
         self.child = Some(child);
         let config = self.config_line();
         self.write(&config)
     }
+}
+
+/// Kill `child` and wait for it on a thread (never on the UI's).
+fn reap(mut child: Child) {
+    let _ = child.kill();
+    let _ = std::thread::Builder::new().name("voice-reap".into()).spawn(move || { let _ = child.wait(); });
 }
 
 impl Drop for Worker {
@@ -202,15 +230,41 @@ mod tests {
     }
 
     #[test]
+    fn each_helper_has_its_own_generation() {
+        let (sink, rx) = channel();
+        let argv: Vec<OsString> = vec!["/bin/sh".into(), "-c".into(), "read a; read b; exit 3".into()];
+        let mut worker = Worker::with_command(sink, argv);
+        worker.send(Cmd::Start(1)).unwrap();
+        let first = worker.generation();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)), Ok(Event::Exited(first)));
+        worker.send(Cmd::Start(2)).unwrap();
+        assert_ne!(worker.generation(), first);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)), Ok(Event::Exited(worker.generation())));
+    }
+
+    #[test]
+    fn a_hung_helper_is_killed_and_replaced() {
+        let (sink, rx) = channel();
+        let argv: Vec<OsString> = vec!["/bin/sh".into(), "-c".into(), "while read l; do :; done; sleep 30".into()];
+        let mut worker = Worker::with_command(sink, argv);
+        worker.send(Cmd::Start(1)).unwrap();
+        let first = worker.generation();
+        worker.restart();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)), Ok(Event::Exited(first)));
+        worker.send(Cmd::Start(2)).unwrap();
+        assert_ne!(worker.generation(), first);
+    }
+
+    #[test]
     fn helper_exit_fails_pending_and_respawns() {
         let (sink, rx) = channel();
         // reads the config line and one command, then dies
         let argv: Vec<OsString> = vec!["/bin/sh".into(), "-c".into(), "read a; read b; exit 3".into()];
         let mut worker = Worker::with_command(sink, argv);
         assert_eq!(worker.send(Cmd::Start(1)), Ok(()));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(3)), Ok(Event::Exited));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)), Ok(Event::Exited(worker.generation())));
         assert_eq!(worker.send(Cmd::Start(2)), Ok(()));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(3)), Ok(Event::Exited));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)), Ok(Event::Exited(worker.generation())));
     }
 
     #[test]

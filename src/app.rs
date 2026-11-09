@@ -2349,6 +2349,11 @@ fn load_voice_words() -> Vec<(String, String)> {
         .collect()
 }
 
+/// The pill for voice input that is not set up.
+fn setup_help() -> crate::voice::Outcome {
+    crate::voice::Outcome::Help { title: "Голос не установлен".into(), detail: crate::voice_worker::setup_hint() }
+}
+
 /// «да» and its friends, for a question voice input asked.
 fn is_yes(text: &str) -> bool {
     let word: String = text.to_lowercase().chars().filter(|c| c.is_alphabetic() || c.is_whitespace()).collect();
@@ -2381,20 +2386,21 @@ impl App {
                     self.island.close_activity_panel(now);
                 }
                 let id = self.island.voice.start(now);
-                if self.keyboard_in {
-                    // already ours (the launcher): no enter will come
-                    self.island.voice.focus_seen();
-                }
                 let (device, idle) = (self.island.config.voice_device.clone(), self.island.config.voice_idle_unload);
                 self.voice.configure(&device, idle);
                 match self.voice.send(Cmd::Start(id)) {
                     Ok(()) => {}
-                    Err(e) if e == "setup" => self.island.voice.finish(
-                        Outcome::Failed(format!("Голос не установлен: {}", crate::voice_worker::setup_hint())), now),
-                    Err(e) => self.island.voice.finish(Outcome::Failed(e), now),
+                    Err(e) if e == "setup" => self.island.voice_finish(setup_help(), now),
+                    Err(e) => self.island.voice_finish(Outcome::Failed(e), now),
                 }
-                if self.island.launcher.is_none() {
-                    self.island.live_activity(activity::Event::Voice, now);
+                self.island.voice_show(now);
+                if self.keyboard_in && self.island.voice.wants_keyboard() {
+                    // already ours (the launcher): no enter will come, and a
+                    // quick tap may have come and gone before this command
+                    let held = self.modifiers.shift && self.modifiers.logo;
+                    if self.island.voice.focused_already(held, now) == crate::voice::Release::Tap {
+                        let _ = self.voice.send(Cmd::Cancel(id));
+                    }
                 }
                 self.after_change();
                 "ok".into()
@@ -2420,14 +2426,14 @@ impl App {
                 let _ = self.voice.send(crate::voice_worker::Cmd::Cancel(id));
             }
             Release::Stop(id) => self.voice_stop(id, now),
-            Release::Ignored => {}
+            Release::Ignored | Release::Hung(_) => {}
         }
         self.after_change();
     }
 
     fn voice_stop(&mut self, id: u64, now: Time) {
         if let Err(e) = self.voice.send(crate::voice_worker::Cmd::Stop(id)) {
-            self.island.voice.finish(crate::voice::Outcome::Failed(e), now);
+            self.island.voice_finish(crate::voice::Outcome::Failed(e), now);
         }
     }
 
@@ -2449,6 +2455,11 @@ impl App {
                 let _ = self.voice.send(crate::voice_worker::Cmd::Cancel(id));
             }
             Some(Release::Stop(id)) => self.voice_stop(id, now),
+            Some(Release::Hung(_)) => {
+                // the helper stopped answering: a fresh one for the next hold
+                self.voice.restart();
+                self.island.voice_finish(crate::voice::Outcome::Failed("Распознавание не ответило".into()), now);
+            }
             _ => {}
         }
     }
@@ -2469,18 +2480,36 @@ impl App {
                 }
             }
             Event::Error { id: Some(id), reason } => {
-                if self.island.voice.recognised(id, now) {
-                    let reason = if reason == "empty" { "Не расслышал".to_string() } else { reason };
-                    self.island.voice.finish(Outcome::Failed(reason), now);
+                let current = id == self.island.voice.id() && matches!(self.island.voice.phase(), Phase::Listening | Phase::Recognising);
+                if current {
+                    let outcome = if reason.starts_with("setup:") {
+                        setup_help()
+                    } else if reason == "empty" {
+                        Outcome::Failed("Не расслышал".into())
+                    } else if reason == "timeout" {
+                        Outcome::Failed("Запись слишком длинная".into())
+                    } else {
+                        Outcome::Failed(reason)
+                    };
+                    self.island.voice_finish(outcome, now);
                 }
             }
-            Event::Error { id: None, reason } => eprintln!("island-shell: voice: {reason}"),
-            Event::Exited => {
-                if matches!(self.island.voice.phase(), Phase::Listening | Phase::Recognising) {
-                    self.island.voice.finish(Outcome::Failed("Голосовой помощник завершился".into()), now);
+            Event::Error { id: None, reason } => {
+                eprintln!("island-shell: voice: {reason}");
+                // waiting on a phrase the helper could not deal with
+                if self.island.voice.phase() == Phase::Recognising {
+                    self.island.voice_finish(Outcome::Failed(reason), now);
                 }
             }
-            Event::TypeFailed(reason) => self.island.voice.finish(Outcome::Failed(reason), now),
+            Event::Exited(generation) => {
+                let current = generation == self.voice.generation();
+                if current && matches!(self.island.voice.phase(), Phase::Listening | Phase::Recognising) {
+                    self.island.voice_finish(Outcome::Failed("Голосовой помощник завершился".into()), now);
+                }
+            }
+            Event::TypeFailed { id, reason } => {
+                self.island.voice_type_failed(id, &reason, now);
+            }
         }
         self.after_change();
     }
@@ -2489,7 +2518,7 @@ impl App {
     fn voice_heard(&mut self, text: String, now: Time) {
         let text = text.trim().to_string();
         if text.is_empty() {
-            self.island.voice.finish(crate::voice::Outcome::Failed("Не расслышал".into()), now);
+            self.island.voice_finish(crate::voice::Outcome::Failed("Не расслышал".into()), now);
             return;
         }
         if let Some((intent, until)) = self.voice_confirm.take() {
@@ -2593,8 +2622,11 @@ impl App {
                 ran(Some("record"), 0.3)
             }
             Intent::Note { pad, text, plain } => {
-                self.island.notes.append(pad.as_deref(), &text, &plain, now);
-                Outcome::Ran { symbol: Some("folder"), text: format!("Заметка: {text}"), hold: 1.4 }
+                if self.island.notes.append(pad.as_deref(), &text, &plain, now) {
+                    Outcome::Ran { symbol: Some("folder"), text: format!("Заметка: {text}"), hold: 1.4 }
+                } else {
+                    Outcome::Failed("Заметка не записана".into())
+                }
             }
             Intent::Calc(query) => match crate::calc::answer(&query) {
                 Some(answer) => Outcome::Ran { symbol: None, text: format!("{} {}", answer.detail, answer.shown), hold: 3.0 },
@@ -2628,10 +2660,11 @@ impl App {
                     }
                     crate::voice_type::Route::Window => {
                         let tx = self.voice_tx.clone();
+                        let id = self.island.voice.id();
                         // the keyboard goes back to the window first
                         crate::voice_type::type_text(text.clone(), None, Duration::from_millis(120), move |result| {
                             if let Err(reason) = result {
-                                let _ = tx.send(crate::voice_worker::Event::TypeFailed(reason));
+                                let _ = tx.send(crate::voice_worker::Event::TypeFailed { id, reason });
                             }
                         });
                     }
@@ -2639,7 +2672,7 @@ impl App {
                 Outcome::Typed(text)
             }
         };
-        self.island.voice.finish(outcome, now);
+        self.island.voice_finish(outcome, now);
     }
 }
 
