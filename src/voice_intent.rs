@@ -441,7 +441,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("алакритти", "alacritty"),
 ];
 
-fn translit(s: &str) -> String {
+pub fn translit(s: &str) -> String {
     s.chars().map(|c| match c {
         'а' => "a", 'б' => "b", 'в' => "v", 'г' => "g", 'д' => "d", 'е' => "e", 'ж' => "zh", 'з' => "z",
         'и' => "i", 'й' => "y", 'к' => "k", 'л' => "l", 'м' => "m", 'н' => "n", 'о' => "o", 'п' => "p",
@@ -501,61 +501,6 @@ fn calc(w: &[&str]) -> Option<Intent> {
         i += used;
     }
     (has_op && crate::calc::answer(&query).is_some()).then_some(Intent::Calc(query))
-}
-
-// ---- typed text --------------------------------------------------------
-
-/// Terms Parakeet writes in Cyrillic, given back their own spelling.
-const TERMS: &[(&str, &str)] = &[
-    ("фаерфокс", "Firefox"),
-    ("файрфокс", "Firefox"),
-    ("вай-фай", "Wi-Fi"),
-    ("вайфай", "Wi-Fi"),
-    ("блютуз", "Bluetooth"),
-    ("блютус", "Bluetooth"),
-    ("гитхаб", "GitHub"),
-    ("гетхаб", "GitHub"),
-    ("гидхаб", "GitHub"),
-    ("ридми", "README"),
-    ("редми", "README"),
-    ("телеграм", "Telegram"),
-    ("телеграмм", "Telegram"),
-    ("вейленд", "Wayland"),
-    ("вэйленд", "Wayland"),
-    ("вайланд", "Wayland"),
-];
-
-/// `text` with whole words from `extra` (the user's own, first) and the
-/// built-in table replaced, case-insensitively.
-pub fn polish_with(text: &str, extra: &[(String, String)]) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut word = String::new();
-    let flush = |word: &mut String, out: &mut String| {
-        if word.is_empty() {
-            return;
-        }
-        let key = word.to_lowercase().replace('ё', "е");
-        let hit = extra.iter().find(|(k, _)| k.to_lowercase() == key).map(|(_, v)| v.as_str())
-            .or_else(|| TERMS.iter().find(|(k, _)| *k == key).map(|(_, v)| *v));
-        out.push_str(hit.unwrap_or(word));
-        word.clear();
-    };
-    for c in text.chars() {
-        if c.is_alphanumeric() || (c == '-' && !word.is_empty()) {
-            word.push(c);
-        } else {
-            flush(&mut word, &mut out);
-            out.push(c);
-        }
-    }
-    flush(&mut word, &mut out);
-    out
-}
-
-/// `polish_with` and the built-in table only.
-#[cfg(test)]
-pub fn polish(text: &str) -> String {
-    polish_with(text, &[])
 }
 
 #[cfg(test)]
@@ -683,13 +628,5 @@ mod tests {
         assert_eq!(number(&["forty", "two"]), Some((42.0, 2)));
         assert_eq!(number(&["12"]), Some((12.0, 1)));
         assert_eq!(number(&["минут"]), None);
-    }
-
-    #[test]
-    fn typed_text_gets_its_terms_back() {
-        let out = polish("Скинь ссылку на Гетхаб, обнови людьми и включи вай-фай.");
-        assert_eq!(out, "Скинь ссылку на GitHub, обнови людьми и включи Wi-Fi.");
-        assert_eq!(polish("Открой фаерфокс и ридми"), "Открой Firefox и README");
-        assert_eq!(polish_with("Это айленд", &[("айленд".into(), "island".into())]), "Это island");
     }
 }

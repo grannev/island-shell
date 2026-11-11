@@ -95,7 +95,12 @@ impl Worker {
             Cmd::Stop(id) => format!(r#"{{"cmd":"stop","id":{id}}}"#),
             Cmd::Cancel(id) => format!(r#"{{"cmd":"cancel","id":{id}}}"#),
         };
-        self.write(&line)
+        // a helper that has just died may not be reaped yet, so it still
+        // looked alive: the write fails, and a new one takes the command
+        self.write(&line).or_else(|_| {
+            self.ensure()?;
+            self.write(&line)
+        })
     }
 
     /// The device and idle timeout, now and for every helper started later.

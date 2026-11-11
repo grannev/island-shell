@@ -2651,7 +2651,7 @@ impl App {
                 Outcome::Confirm("Выйти из сеанса?".into())
             }
             Intent::Type(text) => {
-                let text = crate::voice_intent::polish_with(&text, &self.voice_words);
+                let text = crate::voice_spell::polish_with(&text, &self.voice_words);
                 match crate::voice_type::route(self.island.launcher.is_some()) {
                     crate::voice_type::Route::Launcher => {
                         if let Some(l) = self.island.launcher.as_mut() {
