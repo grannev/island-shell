@@ -407,7 +407,16 @@ NPU (Core Ultra 9 185H, NPU 3720; driver by `scripts/06-npu.sh`, model by
 `scripts/voice-setup.sh`); `src/voice_intent.rs` turns the text into a command
 (whole-utterance rules, Russian numbers) or text typed by `wtype`
 (`src/voice_type.rs`); `src/voice.rs` is the hold and its pill, the frame
-breathes in shifting hues while it listens.
+breathes in shifting hues while it listens. Typed text's spelling is
+`src/voice_spell.rs`: a table of terms Parakeet writes in Cyrillic and
+dictated addresses («ютуб дот ком» → youtube.com).
+Text off the screen (2026-11-16): Ctrl with the Copilot key (`island-shell
+ocr`, `src/screen_text.rs`) runs `slurp` for a rectangle and `grim` for its
+picture on a thread; the same helper reads it (`ai/ocr.py`, PP-OCRv5 detector
+and East Slavic recogniser on the NPU, fixed shapes: 960 / 1920 px squares,
+48×640 lines cut between words) and the text goes to the clipboard; the pill
+is the voice pill in its reading state (`Voice::read`, `Outcome::Read`).
+Ctrl+Shift+S is the plain screenshot (`screenshot.sh`, as Mod+Print).
 
 All user applications and file openers use `launch.rs` to run in independent
 systemd user scopes. Never spawn them directly in island-shell.service or use

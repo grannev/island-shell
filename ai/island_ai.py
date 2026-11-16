@@ -1,4 +1,4 @@
-"""island-ai: the island's voice helper.
+"""island-ai: the island's helper for speech and for text on the screen.
 
 The island starts it as a child and talks JSON lines over stdin / stdout:
 
@@ -6,15 +6,18 @@ The island starts it as a child and talks JSON lines over stdin / stdout:
        {"cmd":"stop","id":N}   end it and recognise what was said
        {"cmd":"cancel","id":N} end it and forget it
        {"cmd":"config","device":"NPU","idle_unload":300}
+       {"cmd":"ocr","id":N,"path":"…","remove":bool}  read the text in a picture
   out: {"ev":"state","state":"loading|ready|unloaded","device":"NPU","first":bool}
        {"ev":"level","id":N,"rms":0..1}            ~30 times a second
        {"ev":"text","id":N,"text":"…","device":"NPU","ms":int}
+       {"ev":"read","id":N,"text":"…","lines":int,"device":"NPU","ms":int}
        {"ev":"error","id":N|null,"reason":"…"}
 
 The model loads on the first start (capture begins at once, so nothing said
 while it loads is lost) and is dropped after idle_unload seconds unused.
 Debugging: --file <wav> recognises a file; --selftest compiles the model
-and recognises a second of silence.
+and recognises a second of silence; --ocr <picture> [device] reads one;
+--ocr-selftest compiles the reader's models.
 """
 import concurrent.futures
 import glob
@@ -126,7 +129,8 @@ class FileCapture:
 
 class Helper:
     def __init__(self, recogniser_factory, capture_factory, out, threaded=True,
-                 cache_empty=None, clock=time.monotonic, missing=None):
+                 cache_empty=None, clock=time.monotonic, missing=None,
+                 reader_factory=None, reader_missing=None):
         self.recogniser_factory = recogniser_factory
         self.capture_factory = capture_factory
         self.out = out
@@ -143,6 +147,11 @@ class Helper:
         self.capture = None
         self.capture_started = 0.0
         self.missing = list(missing or [])
+        # reading text off the screen: its own models, loaded on first use
+        self.reader_factory = reader_factory
+        self.reader_missing = list(reader_missing or [])
+        self.reader = None
+        self.reader_on = None
         # loading and recognising run one after another, off the stdin loop
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=1) if threaded else None
         self.busy = 0
@@ -201,6 +210,45 @@ class Helper:
             if msg.get("id") == self.current and self.capture is not None:
                 self.capture.cancel()
                 self.current, self.capture = None, None
+        elif cmd == "ocr":
+            ident, path, remove = msg["id"], msg["path"], bool(msg.get("remove"))
+            self.last_used = self.clock()
+            self._run(lambda: self._read(ident, path, remove), ident)
+
+    def _read(self, ident, path, remove):
+        try:
+            if self.reader_missing or self.reader_factory is None:
+                self.out({"ev": "error", "id": ident, "reason": "setup:" + ",".join(self.reader_missing or ["ocr"])})
+                return
+            if self.reader is None:
+                wanted = "NPU" if self.device == "auto" else self.device
+                self.out({"ev": "state", "state": "loading", "device": wanted, "first": False})
+                error = None
+                for device in dict.fromkeys([wanted, "CPU"]):
+                    try:
+                        self.reader, self.reader_on = self.reader_factory(device), device
+                        break
+                    except Exception as e:
+                        error = f"{device}: {e}"
+                if self.reader is None:
+                    self.out({"ev": "error", "id": ident, "reason": error})
+                    return
+                self.out({"ev": "state", "state": "ready", "device": self.reader_on, "first": False})
+            started = time.perf_counter()
+            lines = self.reader(path)
+            ms = int((time.perf_counter() - started) * 1000)
+            self.last_used = self.clock()
+            if not lines:
+                self.out({"ev": "error", "id": ident, "reason": "empty"})
+                return
+            self.out({"ev": "read", "id": ident, "text": "\n".join(lines), "lines": len(lines),
+                      "device": self.reader_on, "ms": ms})
+        finally:
+            if remove:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
 
     def _load(self):
         first = self.cache_empty()
@@ -246,6 +294,9 @@ class Helper:
                 and self.clock() - self.last_used > self.idle_unload):
             self.recogniser = None
             self.out({"ev": "state", "state": "unloaded", "device": self.loaded_on, "first": False})
+        if (self.reader is not None and self.busy == 0
+                and self.clock() - self.last_used > self.idle_unload):
+            self.reader = None
 
 
 def parakeet_factory(device):
@@ -259,6 +310,20 @@ def parakeet_factory(device):
     return rec
 
 
+def ocr_factory(device):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from ocr import Ocr
+
+    return Ocr(device, cache=CACHE)
+
+
+def ocr_missing():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import ocr
+
+    return ocr.missing()
+
+
 def main():
     lock = threading.Lock()
 
@@ -268,7 +333,7 @@ def main():
             sys.stdout.flush()
 
     args = sys.argv[1:]
-    if args and args[0] in ("--file", "--selftest"):
+    if args and args[0] in ("--file", "--selftest"):  # (voice)
         rec_started = time.perf_counter()
         rec = parakeet_factory(args[2] if len(args) > 2 else "NPU")
         print(f"load {time.perf_counter() - rec_started:.2f} s on {rec.device}", flush=True)
@@ -278,7 +343,25 @@ def main():
         print(f"{(time.perf_counter() - t) * 1000:.0f} ms | {text}", flush=True)
         return
 
-    serve(Helper(parakeet_factory, PwCapture, out, missing=preflight()), sys.stdin)
+    if args and args[0] == "--ocr-selftest":
+        started = time.perf_counter()
+        reader = ocr_factory(args[1] if len(args) > 1 else "NPU")
+        reader.compile_all()
+        print(f"reader: load {time.perf_counter() - started:.2f} s on {reader.device}", flush=True)
+        return
+    if args and args[0] == "--ocr":
+        started = time.perf_counter()
+        reader = ocr_factory(args[2] if len(args) > 2 else "NPU")
+        print(f"load {time.perf_counter() - started:.2f} s on {reader.device}", flush=True)
+        for _ in range(2):
+            t = time.perf_counter()
+            lines = reader(args[1])
+            print(f"{(time.perf_counter() - t) * 1000:.0f} ms, {len(lines)} lines", flush=True)
+        print("\n".join(lines), flush=True)
+        return
+
+    serve(Helper(parakeet_factory, PwCapture, out, missing=preflight(),
+                 reader_factory=ocr_factory, reader_missing=ocr_missing()), sys.stdin)
 
 
 def serve(helper, stream):

@@ -545,8 +545,13 @@ What it understands (numbers as words or digits):
 
 Parakeet spells English terms inside Russian speech in Cyrillic; typed
 text gets the common ones back (Firefox, Wi-Fi, Bluetooth, GitHub, README,
-Telegram, Wayland), and `~/.config/island-shell/voice-words.txt` adds your
-own as `слово = Replacement` lines (read at start).
+Telegram, Wayland, YouTube, Docker…: the table in `src/voice_spell.rs`, a
+term may be two words), and `~/.config/island-shell/voice-words.txt` adds
+your own as `слово = Replacement` lines (read at start). A dictated address
+is put together: «ютуб дот ком» types `youtube.com`, «гитхаб точка ком слэш
+торвальдс слэш линукс» `github.com/torvalds/linux`, «иван собака джимейл
+точка ком» `ivan@gmail.com` (a said dot before a top-level domain is what
+makes it an address, so «собака» and «точка» stay words elsewhere).
 
 Setup: `sudo sh scripts/06-npu.sh` (the NPU's user-space driver, the
 `render` group, `wtype`; log in again), then `sh scripts/voice-setup.sh` (a
@@ -558,6 +563,23 @@ $mod+Shift+XF86TouchpadOff exec island-shell voice start`. The helper
 (`ai/island_ai.py`) is started by the island on the first hold and keeps the
 model ~5 minutes after the last one; without the NPU it falls back to the
 CPU and the pill says «CPU».
+
+## Text off the screen
+
+Ctrl with the Copilot key (`island-shell ocr`) dims the screen for a
+rectangle to be dragged (`slurp`; Escape cancels); the text inside it is
+read on the NPU and copied to the clipboard, and a pill says how many lines
+and how they begin. `island-shell ocr <picture>` reads a picture file the
+same way. `grim` takes the rectangle's picture; the same helper reads it
+with PP-OCRv5 (`ai/ocr.py`: a detector, then a recogniser for Russian,
+Ukrainian, Belarusian and English, ~13 MB together, Apache-2.0) — about
+half a second for a paragraph, ~1.5 s for the whole screen. Words read in
+two scripts at once («bеnch» with a Cyrillic е) are put back into one, and
+a line cut by the rectangle's edge is dropped rather than guessed. Setup is
+the voice input's (`sh scripts/voice-setup.sh` fetches the models); the
+binding — niri: `Mod+Ctrl+Shift+XF86TouchpadOff repeat=false { spawn
+"island-shell" "ocr"; }`, sway: `bindsym --no-repeat
+$mod+Ctrl+Shift+XF86TouchpadOff exec island-shell ocr`.
 
 ## Performance
 
@@ -774,10 +796,13 @@ while the compact island remains hidden.
     src/clipboard.rs  wl-copy and the cliphist history for "clip:"
     src/recorder.rs wf-recorder: start, stop (SIGINT), the first frame
     src/voice.rs    voice input's hold, its pill and the frame's glow
-    src/voice_intent.rs  what a phrase asks for: commands, numbers, typed terms
+    src/voice_intent.rs  what a phrase asks for: commands and numbers
+    src/voice_spell.rs   typed text's spelling: terms, dictated addresses
+    src/screen_text.rs   text off the screen: the rectangle and its picture
     src/voice_worker.rs  the voice helper process seen from the island
     src/voice_type.rs    typing into the focused window (wtype, the clipboard)
     ai/island_ai.py the voice helper: microphone, Parakeet on the NPU
+    ai/ocr.py       reading a picture's text: PP-OCRv5 on the NPU
     src/weather.rs  open-meteo forecast for the calendar, sky symbols
     nvim/           the companion plugin (lua/island.lua), a lazy.nvim `dir`
     scripts/        install.sh, island-cmd.sh (the sway bindings' entry)

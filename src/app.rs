@@ -395,6 +395,8 @@ pub struct App {
     voice_confirm: Option<(crate::voice_intent::Intent, Time)>,
     /// the user's own spellings for typed text (`voice-words.txt`)
     voice_words: Vec<(String, String)>,
+    /// `slurp` is up, asking for the rectangle whose text to read
+    screen_text_selecting: bool,
     kbd_interactivity: KeyboardInteractivity,
     /// where the pointer is, in logical px inside the surface
     pointer_at: (f64, f64),
@@ -589,6 +591,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         voice_tx,
         voice_confirm: None,
         voice_words: load_voice_words(),
+        screen_text_selecting: false,
         modifiers: Modifiers::default(),
         kbd_interactivity: KeyboardInteractivity::None,
         pointer_at: (0.0, 0.0),
@@ -1296,6 +1299,15 @@ impl App {
                 return reply;
             }
             Command::Voice(action) => return self.voice_command(&action, now),
+            Command::ScreenText(None) => return self.screen_text_command(),
+            Command::ScreenText(Some(path)) => {
+                if self.island.voice.phase() == crate::voice::Phase::Listening {
+                    return "error: voice input is listening".into();
+                }
+                self.screen_text_read(path, false, now);
+                self.after_change();
+                return "ok".into();
+            }
             Command::Timer(command) => {
                 let reply = match self.island.timer_command(&command, now) {
                     Ok(reply) => reply,
@@ -2354,6 +2366,11 @@ fn setup_help() -> crate::voice::Outcome {
     crate::voice::Outcome::Help { title: "Голос не установлен".into(), detail: crate::voice_worker::setup_hint() }
 }
 
+/// The pill for reading text off the screen that is not set up.
+fn read_help() -> crate::voice::Outcome {
+    crate::voice::Outcome::Help { title: "Чтение текста не установлено".into(), detail: crate::voice_worker::setup_hint() }
+}
+
 /// «да» and its friends, for a question voice input asked.
 fn is_yes(text: &str) -> bool {
     let word: String = text.to_lowercase().chars().filter(|c| c.is_alphabetic() || c.is_whitespace()).collect();
@@ -2415,6 +2432,66 @@ impl App {
             }
             _ => "error: expected start, stop or cancel".into(),
         }
+    }
+
+    /// `island-shell ocr` (Ctrl with the Copilot key): ask for a rectangle
+    /// of the screen; its text is read and copied when it comes.
+    fn screen_text_command(&mut self) -> String {
+        if self.island.auth_active() {
+            return "error: Touch ID is asking".into();
+        }
+        if self.island.voice.phase() == crate::voice::Phase::Listening {
+            return "error: voice input is listening".into();
+        }
+        if self.screen_text_selecting {
+            return "ok".into();
+        }
+        self.screen_text_selecting = true;
+        let tx = self.voice_tx.clone();
+        crate::screen_text::select(self.island.voice.id() + 1, move |selection| {
+            let _ = tx.send(crate::voice_worker::Event::Selected(selection));
+        });
+        "ok".into()
+    }
+
+    /// The rectangle was chosen (or not).
+    fn screen_text_selected(&mut self, selection: crate::screen_text::Selection, now: Time) {
+        use crate::screen_text::Selection;
+        use crate::voice::Outcome;
+        self.screen_text_selecting = false;
+        match selection {
+            Selection::Cancelled => {}
+            Selection::Captured(path) => {
+                if self.island.voice.phase() == crate::voice::Phase::Listening {
+                    // a hold began meanwhile: speech has the pill
+                    let _ = std::fs::remove_file(&path);
+                    return;
+                }
+                self.screen_text_read(path, true, now);
+            }
+            Selection::Missing(tool) => {
+                self.island.voice.read(now);
+                self.island.voice_finish(Outcome::Help { title: format!("Не установлен {tool}"), detail: format!("sudo apt install {tool}") }, now);
+            }
+            Selection::Failed(reason) => {
+                self.island.voice.read(now);
+                self.island.voice_finish(Outcome::Failed(reason), now);
+            }
+        }
+    }
+
+    /// Send the picture at `path` to be read (`temporary`: and removed).
+    fn screen_text_read(&mut self, path: std::path::PathBuf, temporary: bool, now: Time) {
+        let id = self.island.voice.read(now);
+        let (device, idle) = (self.island.config.voice_device.clone(), self.island.config.voice_idle_unload);
+        self.voice.configure(&device, idle);
+        if let Err(e) = self.voice.send(crate::voice_worker::Cmd::Read(id, path.clone(), temporary)) {
+            if temporary {
+                let _ = std::fs::remove_file(&path);
+            }
+            self.island.voice_finish(if e == "setup" { read_help() } else { crate::voice::Outcome::Failed(e) }, now);
+        }
+        self.island.voice_show(now);
     }
 
     /// The Copilot key came up.
@@ -2482,10 +2559,11 @@ impl App {
             Event::Error { id: Some(id), reason } => {
                 let current = id == self.island.voice.id() && matches!(self.island.voice.phase(), Phase::Listening | Phase::Recognising);
                 if current {
+                    let reading = self.island.voice.reading();
                     let outcome = if reason.starts_with("setup:") {
-                        setup_help()
+                        if reading { read_help() } else { setup_help() }
                     } else if reason == "empty" {
-                        Outcome::Failed("Не расслышал".into())
+                        Outcome::Failed(if reading { "Текст не найден" } else { "Не расслышал" }.into())
                     } else if reason == "timeout" {
                         Outcome::Failed("Запись слишком длинная".into())
                     } else {
@@ -2509,6 +2587,14 @@ impl App {
             }
             Event::TypeFailed { id, reason } => {
                 self.island.voice_type_failed(id, &reason, now);
+            }
+            Event::Selected(selection) => self.screen_text_selected(selection, now),
+            Event::Read { id, text } => {
+                if self.island.voice.reading() && self.island.voice.recognised(id, now) {
+                    crate::clipboard::copy(&text);
+                    let (title, detail) = crate::screen_text::summary(&text);
+                    self.island.voice_finish(Outcome::Read { title, detail }, now);
+                }
             }
         }
         self.after_change();

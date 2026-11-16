@@ -69,6 +69,9 @@ pub enum Command {
     /// `voice <start|stop|cancel>`: the Copilot key's hold (start on the
     /// press; the release is seen by the island itself)
     Voice(String),
+    /// copy the text in a rectangle of the screen that the user selects,
+    /// or in the picture at this path
+    ScreenText(Option<PathBuf>),
     /// `compact [all|none|<item> [on|off|toggle]]`: what the closed island
     /// shows at rest, kept in the config file
     Compact(Vec<String>),
@@ -160,6 +163,8 @@ impl Command {
             ["task", rest @ ..] => Command::Task(crate::tasks::parse(rest, false)?),
             ["progress", rest @ ..] => Command::Task(crate::tasks::parse(rest, true)?),
             ["voice", action @ ("start" | "stop" | "cancel")] => Command::Voice(action.to_string()),
+            ["ocr"] | ["screen-text"] => Command::ScreenText(None),
+            ["ocr", path @ ..] => Command::ScreenText(Some(PathBuf::from(path.join(" ")))),
             ["quit"] => Command::Quit,
             _ => return None,
         })
@@ -266,6 +271,9 @@ mod tests {
         assert_eq!(Command::parse("voice start"), Some(Command::Voice("start".into())));
         assert_eq!(Command::parse("voice stop"), Some(Command::Voice("stop".into())));
         assert_eq!(Command::parse("voice cancel"), Some(Command::Voice("cancel".into())));
+        assert_eq!(Command::parse("ocr"), Some(Command::ScreenText(None)));
+        assert_eq!(Command::parse("screen-text"), Some(Command::ScreenText(None)));
+        assert_eq!(Command::parse("ocr /tmp/a picture.png"), Some(Command::ScreenText(Some("/tmp/a picture.png".into()))));
         assert_eq!(Command::parse("voice"), None);
         assert_eq!(Command::parse("voice dance"), None);
     }

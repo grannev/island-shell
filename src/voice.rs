@@ -48,6 +48,8 @@ pub enum Outcome {
     Failed(String),
     /// something to do first (voice input not set up): what, and how
     Help { title: String, detail: String },
+    /// text was read off the screen and copied: what happened, how it begins
+    Read { title: String, detail: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -76,11 +78,13 @@ pub struct Voice {
     outcome: Option<Outcome>,
     /// the model is being compiled for the first time
     first_compile: bool,
+    /// this request reads the screen rather than listens
+    reading: bool,
 }
 
 impl Default for Voice {
     fn default() -> Self {
-        Voice { id: 0, phase: Phase::Idle, started: 0.0, since: 0.0, focus: false, bars: Vec::new(), caption: None, outcome: None, first_compile: false }
+        Voice { id: 0, phase: Phase::Idle, started: 0.0, since: 0.0, focus: false, bars: Vec::new(), caption: None, outcome: None, first_compile: false, reading: false }
     }
 }
 
@@ -103,7 +107,21 @@ impl Voice {
         self.focus = false;
         self.bars.clear();
         self.outcome = None;
+        self.reading = false;
         self.id
+    }
+
+    /// A picture of the screen went to be read: a new request, waiting for
+    /// its text (no key is held, so nothing here wants the keyboard).
+    pub fn read(&mut self, now: Time) -> u64 {
+        let id = self.start(now);
+        self.phase = Phase::Recognising;
+        self.reading = true;
+        id
+    }
+
+    pub fn reading(&self) -> bool {
+        self.reading
     }
 
     /// The island has the keyboard: the release can be seen now.
@@ -248,7 +266,7 @@ impl Voice {
 
     pub fn size(&self) -> (f64, f64) {
         match (&self.phase, &self.outcome) {
-            (Phase::Done, Some(Outcome::Confirm(_))) | (_, Some(Outcome::Help { .. })) => (420.0, 92.0),
+            (Phase::Done, Some(Outcome::Confirm(_) | Outcome::Read { .. })) | (_, Some(Outcome::Help { .. })) => (420.0, 92.0),
             (Phase::Done | Phase::Failed, _) => (380.0, 56.0),
             _ => (300.0, 56.0),
         }
@@ -261,6 +279,7 @@ impl Voice {
             Some(Outcome::Confirm(_)) => 5.0,
             Some(Outcome::Failed(_)) => 1.4,
             Some(Outcome::Help { .. }) => 4.0,
+            Some(Outcome::Read { .. }) => 2.6,
             None => 0.0,
         }
     }
@@ -306,8 +325,13 @@ impl Voice {
         let orange = crate::menu_style::ORANGE;
         match (&self.phase, &self.outcome) {
             (Phase::Listening | Phase::Recognising, _) => {
-                crate::menu_style::well(cr, sx, cy, 16.0, Some(orange), alpha * 0.22);
-                crate::quick::mic(cr, sx, cy, false, alpha);
+                if self.reading {
+                    crate::menu_style::well(cr, sx, cy, 16.0, Some(crate::menu_style::TEAL), alpha * 0.22);
+                    viewfinder(cr, sx, cy, 1.0, (1.0, 1.0, 1.0), alpha);
+                } else {
+                    crate::menu_style::well(cr, sx, cy, 16.0, Some(orange), alpha * 0.22);
+                    crate::quick::mic(cr, sx, cy, false, alpha);
+                }
                 // the bars sit in the middle of what the caption leaves
                 let mut right = x0 + w - 16.0;
                 if let Some(caption) = &self.caption {
@@ -352,11 +376,29 @@ impl Voice {
                 cr.move_to(x0 + 70.0, cy + 3.0);
                 pangocairo::functions::show_layout(cr, &detail);
             }
+            (Phase::Done, Some(Outcome::Read { title, detail })) => {
+                let green = crate::edge::SUCCESS_GREEN;
+                let cy = y0 + h / 2.0;
+                crate::menu_style::well(cr, sx + 6.0, cy, 21.0, Some(green), alpha * 0.22);
+                viewfinder(cr, sx + 6.0, cy, 1.25, green, alpha);
+                let first = renderer.layout_ellipsized(cr, title, Font::Caption, w - 100.0, 1);
+                cr.set_source_rgba(1.0, 1.0, 1.0, alpha);
+                cr.move_to(x0 + 70.0, cy - 23.0);
+                pangocairo::functions::show_layout(cr, &first);
+                let second = renderer.layout_ellipsized(cr, detail, Font::Small, w - 100.0, 1);
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.72 * alpha);
+                cr.move_to(x0 + 70.0, cy + 3.0);
+                pangocairo::functions::show_layout(cr, &second);
+            }
             (Phase::Failed, Some(Outcome::Help { title, detail })) => {
                 let orange = crate::menu_style::ORANGE;
                 let cy = y0 + h / 2.0;
                 crate::menu_style::well(cr, sx + 6.0, cy, 21.0, Some(orange), alpha * 0.22);
-                crate::quick::mic(cr, sx + 6.0, cy, true, alpha);
+                if self.reading {
+                    viewfinder(cr, sx + 6.0, cy, 1.25, orange, alpha);
+                } else {
+                    crate::quick::mic(cr, sx + 6.0, cy, true, alpha);
+                }
                 let first = renderer.layout_ellipsized(cr, title, Font::Caption, w - 100.0, 1);
                 cr.set_source_rgba(orange.0, orange.1, orange.2, alpha);
                 cr.move_to(x0 + 70.0, cy - 23.0);
@@ -373,7 +415,11 @@ impl Voice {
                 let t = (now - self.since) / 0.4;
                 let dx = if t < 1.0 { 6.0 * (t * 6.0 * std::f64::consts::PI).sin() * (1.0 - t) } else { 0.0 };
                 crate::menu_style::well(cr, sx + dx, cy, 16.0, Some(red), alpha * 0.22);
-                crate::quick::mic(cr, sx + dx, cy, true, alpha);
+                if self.reading {
+                    viewfinder(cr, sx + dx, cy, 1.0, red, alpha);
+                } else {
+                    crate::quick::mic(cr, sx + dx, cy, true, alpha);
+                }
                 line(cr, renderer, text, tx + dx, cy, x0 + w - 18.0 - tx, red, alpha, 0.0);
             }
             _ => {}
@@ -416,6 +462,32 @@ fn line(cr: &Context, renderer: &Renderer, text: &str, x: f64, cy: f64, width: f
     cr.set_source_rgba(rgb.0, rgb.1, rgb.2, alpha);
     cr.move_to(x.round(), (cy - ext.height() as f64 / 2.0 + dy).round());
     pangocairo::functions::show_layout(cr, &layout);
+}
+
+/// Lines of text in a viewfinder's corners (after SF Symbols'
+/// text.viewfinder), `k` times its 16 px.
+fn viewfinder(cr: &Context, cx: f64, cy: f64, k: f64, rgb: (f64, f64, f64), alpha: f64) {
+    cr.save().unwrap();
+    cr.new_path();
+    cr.translate(cx, cy);
+    cr.scale(k, k);
+    cr.set_line_width(1.7);
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+    let (edge, arm, r) = (8.0, 3.2, 2.2);
+    for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        cr.move_to(sx * edge, sy * (edge - arm));
+        cr.line_to(sx * edge, sy * (edge - r));
+        cr.curve_to(sx * edge, sy * (edge - r * 0.45), sx * (edge - r * 0.45), sy * edge, sx * (edge - r), sy * edge);
+        cr.line_to(sx * (edge - arm), sy * edge);
+    }
+    for (y, right) in [(-3.2, 4.2), (0.0, 4.2), (3.2, 0.8)] {
+        cr.move_to(-4.2, y);
+        cr.line_to(right, y);
+    }
+    cr.set_source_rgba(rgb.0, rgb.1, rgb.2, alpha);
+    let _ = cr.stroke();
+    cr.restore().unwrap();
 }
 
 fn tick(cr: &Context, cx: f64, cy: f64, rgb: (f64, f64, f64), alpha: f64) {
@@ -488,6 +560,34 @@ mod tests {
         v.finish(Outcome::Typed("привет".into()), 1.2);
         assert!(v.type_failed(id, "Текст в буфере обмена", 2.0));
         assert_eq!(v.phase(), Phase::Failed);
+    }
+
+    #[test]
+    fn reading_the_screen_waits_without_the_keyboard() {
+        let mut v = Voice::default();
+        let id = v.read(2.0);
+        assert_eq!(v.phase(), Phase::Recognising);
+        assert!(v.active() && v.reading() && !v.wants_keyboard() && !v.holding());
+        assert!(v.glow(2.5).is_some());
+        assert_eq!(v.size(), (300.0, 56.0));
+        // the key's release means nothing to it
+        assert_eq!(v.released(2.1), Release::Ignored);
+        assert!(v.recognised(id, 2.6));
+        v.finish(Outcome::Read { title: "Текст скопирован · 2 строки".into(), detail: "Привет, мир".into() }, 2.6);
+        assert_eq!(v.phase(), Phase::Done);
+        assert_eq!(v.size(), (420.0, 92.0));
+        assert!(!v.over(2.6 + 2.5));
+        assert!(v.over(2.6 + 2.7));
+        // a hold after it is speech again
+        v.start(6.0);
+        assert!(!v.reading());
+    }
+
+    #[test]
+    fn reading_that_never_answers_is_hung() {
+        let mut v = Voice::default();
+        let id = v.read(0.0);
+        assert_eq!(v.check(RECOGNISE_WAIT + 0.1), Some(Release::Hung(id)));
     }
 
     #[test]

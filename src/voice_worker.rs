@@ -20,13 +20,19 @@ pub enum Event {
     Exited(u64),
     /// typing request `id`'s text into the window failed (from `voice_type`)
     TypeFailed { id: u64, reason: String },
+    /// the text in request `id`'s picture
+    Read { id: u64, text: String },
+    /// a rectangle of the screen was asked for (from `screen_text`)
+    Selected(crate::screen_text::Selection),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
     Start(u64),
     Stop(u64),
     Cancel(u64),
+    /// read the text in the picture at this path; true: then remove it
+    Read(u64, PathBuf, bool),
 }
 
 pub type Sink = Arc<dyn Fn(Event) + Send + Sync>;
@@ -49,6 +55,7 @@ pub fn parse(line: &str) -> Option<Event> {
             device: text("device").unwrap_or_default(),
             ms: v.get("ms").and_then(|x| x.as_u64()).unwrap_or(0),
         },
+        "read" => Event::Read { id: id()?, text: text("text")? },
         "error" => Event::Error { id: id(), reason: text("reason").unwrap_or_default() },
         _ => return None,
     })
@@ -94,6 +101,7 @@ impl Worker {
             Cmd::Start(id) => format!(r#"{{"cmd":"start","id":{id}}}"#),
             Cmd::Stop(id) => format!(r#"{{"cmd":"stop","id":{id}}}"#),
             Cmd::Cancel(id) => format!(r#"{{"cmd":"cancel","id":{id}}}"#),
+            Cmd::Read(id, path, remove) => serde_json::json!({"cmd": "ocr", "id": id, "path": path, "remove": remove}).to_string(),
         };
         // a helper that has just died may not be reaped yet, so it still
         // looked alive: the write fails, and a new one takes the command
@@ -222,6 +230,8 @@ mod tests {
         assert_eq!(parse(r#"{"ev":"error","id":null,"reason":"NPU: broken"}"#),
             Some(Event::Error { id: None, reason: "NPU: broken".into() }));
         assert_eq!(parse(r#"{"ev":"error","id":4,"reason":"empty"}"#), Some(Event::Error { id: Some(4), reason: "empty".into() }));
+        assert_eq!(parse(r#"{"ev":"read","id":9,"text":"Привет\nмир","lines":2,"device":"NPU","ms":480}"#),
+            Some(Event::Read { id: 9, text: "Привет\nмир".into() }));
         assert_eq!(parse("load 1.5 s on NPU"), None);
         assert_eq!(parse(r#"{"ev":"what"}"#), None);
     }
@@ -286,5 +296,10 @@ mod tests {
         }).collect();
         assert_eq!(reasons[0], r#"{"cmd":"config","device":"CPU","idle_unload":120.0}"#);
         assert_eq!(reasons[1], r#"{"cmd":"stop","id":9}"#);
+        worker.send(Cmd::Read(10, "/run/user/1000/x.ppm".into(), true)).unwrap();
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Event::Error { reason, .. }) => assert_eq!(reason, r#"{"cmd":"ocr","id":10,"path":"/run/user/1000/x.ppm","remove":true}"#),
+            other => panic!("{other:?}"),
+        }
     }
 }

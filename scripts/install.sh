@@ -13,6 +13,7 @@ install -Dm644 assets/waybar/bluetooth.svg "$HOME/.local/share/island-shell/icon
 # the voice helper (its venv and model come from scripts/voice-setup.sh)
 install -Dm644 ai/island_ai.py "$HOME/.local/share/island-shell/ai/island_ai.py"
 install -Dm644 ai/parakeet.py "$HOME/.local/share/island-shell/ai/parakeet.py"
+install -Dm644 ai/ocr.py "$HOME/.local/share/island-shell/ai/ocr.py"
 echo "installed $HOME/.local/bin/island-shell"
 # the user service (started by the sway and niri configs, see README)
 install -Dm644 systemd/island-shell.service "$HOME/.config/systemd/user/island-shell.service"

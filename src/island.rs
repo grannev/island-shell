@@ -2540,7 +2540,7 @@ impl Island {
         use crate::voice::Outcome;
         if self.config.edge_light {
             match outcome {
-                Outcome::Ran { .. } => self.edge.pulse(crate::edge::Wave::Flash, crate::edge::SUCCESS_GREEN, now),
+                Outcome::Ran { .. } | Outcome::Read { .. } => self.edge.pulse(crate::edge::Wave::Flash, crate::edge::SUCCESS_GREEN, now),
                 Outcome::Failed(_) | Outcome::Help { .. } => self.edge.pulse(crate::edge::Wave::Shudder, crate::edge::FAILURE_RED, now),
                 _ => {}
             }
@@ -8294,6 +8294,60 @@ mod halo_look {
         }
         drop(cr);
         surface
+    }
+
+    /// Reading text off the screen, a row per state: waiting for the text
+    /// (with the frame's glow), the text copied, nothing found.
+    fn screen_text_image() -> cairo::ImageSurface {
+        use crate::voice::Outcome;
+        let (w, h) = (1504.0, 1002.0);
+        let (cw, ch, zoom) = (460.0, 120.0, 2.0);
+        let rows = 3;
+        let surface = cairo::ImageSurface::create(cairo::Format::Rgb24, (cw * zoom) as i32, (rows as f64 * ch * zoom) as i32).unwrap();
+        let cr = Context::new(&surface).unwrap();
+        for row in 0..rows {
+            let renderer = Renderer::new(1.5);
+            let mut island = tests::gallery_island_pub();
+            island.config.compact.mascot = false;
+            island.mascot_chip = Quintic::at_rest(0.0, CHIP_DUR);
+            let scratch = cairo::ImageSurface::create(cairo::Format::ARgb32, 2256, 300).unwrap();
+            let sc = Context::new(&scratch).unwrap();
+            sc.scale(1.5, 1.5);
+            let mut t = 9.0;
+            let id = island.voice.read(t);
+            island.voice_show(t);
+            for _ in 0..60 { island.advance(t); island.draw(&sc, &renderer, w / 2.0, t); island.draw_edges(&sc, w, h, w / 2.0, t); t += 1.0 / 60.0; }
+            if row >= 1 {
+                island.voice.recognised(id, t);
+                let outcome = if row == 1 {
+                    let (title, detail) = crate::screen_text::summary("Надо обновить README и закоммитить фикс для Wayland layer shell.\nвторая\nтретья");
+                    Outcome::Read { title, detail }
+                } else {
+                    Outcome::Failed("Текст не найден".into())
+                };
+                island.voice.finish(outcome, t);
+                for _ in 0..40 { island.advance(t); island.draw(&sc, &renderer, w / 2.0, t); island.draw_edges(&sc, w, h, w / 2.0, t); t += 1.0 / 60.0; }
+            }
+            cr.save().unwrap();
+            cr.translate(0.0, row as f64 * ch * zoom);
+            cr.rectangle(0.0, 0.0, cw * zoom, ch * zoom - 2.0);
+            cr.clip();
+            cr.scale(zoom, zoom);
+            cr.translate(cw / 2.0 - w / 2.0, 0.0);
+            cr.set_source_rgb(0.15, 0.32, 0.38);
+            cr.paint().unwrap();
+            island.draw_edges(&cr, w, h, w / 2.0, t);
+            island.draw(&cr, &renderer, w / 2.0, t);
+            island.draw_frame_marks(&cr, &renderer, w, h, t);
+            cr.restore().unwrap();
+        }
+        drop(cr);
+        surface
+    }
+
+    #[test]
+    fn reading_the_screen_looks_as_before() {
+        crate::golden::check("screen_text", &screen_text_image());
     }
 
     #[test]

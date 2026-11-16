@@ -148,8 +148,7 @@ fn addresses(toks: Vec<Token>, extra: &[(String, String)]) -> Vec<Token> {
     let alone = matches!(found.as_slice(), [(0, end, _)] if toks[end + 1..].iter().all(|t| t.text == "."));
     let mut out = Vec::with_capacity(toks.len());
     let mut found = found.into_iter().peekable();
-    let mut i = 0;
-    for t in toks {
+    for (i, t) in toks.into_iter().enumerate() {
         match found.peek() {
             Some((start, end, _)) if i >= *start && i <= *end => {
                 if i == *end {
@@ -161,7 +160,6 @@ fn addresses(toks: Vec<Token>, extra: &[(String, String)]) -> Vec<Token> {
             _ if alone => {}
             _ => out.push(t),
         }
-        i += 1;
     }
     out
 }

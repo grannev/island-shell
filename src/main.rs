@@ -58,6 +58,7 @@ mod timer_page;
 mod touch;
 mod touchid;
 mod tray;
+mod screen_text;
 mod voice;
 mod voice_intent;
 mod voice_spell;
