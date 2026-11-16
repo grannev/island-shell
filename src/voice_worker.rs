@@ -29,6 +29,8 @@ pub enum Event {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
     Start(u64),
+    /// a hold for the English model
+    StartEnglish(u64),
     Stop(u64),
     Cancel(u64),
     /// read the text in the picture at this path; true: then remove it
@@ -99,6 +101,7 @@ impl Worker {
         self.ensure()?;
         let line = match cmd {
             Cmd::Start(id) => format!(r#"{{"cmd":"start","id":{id}}}"#),
+            Cmd::StartEnglish(id) => format!(r#"{{"cmd":"start","id":{id},"lang":"en"}}"#),
             Cmd::Stop(id) => format!(r#"{{"cmd":"stop","id":{id}}}"#),
             Cmd::Cancel(id) => format!(r#"{{"cmd":"cancel","id":{id}}}"#),
             Cmd::Read(id, path, remove) => serde_json::json!({"cmd": "ocr", "id": id, "path": path, "remove": remove}).to_string(),
@@ -296,6 +299,11 @@ mod tests {
         }).collect();
         assert_eq!(reasons[0], r#"{"cmd":"config","device":"CPU","idle_unload":120.0}"#);
         assert_eq!(reasons[1], r#"{"cmd":"stop","id":9}"#);
+        worker.send(Cmd::StartEnglish(11)).unwrap();
+        match rx.recv_timeout(Duration::from_secs(3)) {
+            Ok(Event::Error { reason, .. }) => assert_eq!(reason, r#"{"cmd":"start","id":11,"lang":"en"}"#),
+            other => panic!("{other:?}"),
+        }
         worker.send(Cmd::Read(10, "/run/user/1000/x.ppm".into(), true)).unwrap();
         match rx.recv_timeout(Duration::from_secs(3)) {
             Ok(Event::Error { reason, .. }) => assert_eq!(reason, r#"{"cmd":"ocr","id":10,"path":"/run/user/1000/x.ppm","remove":true}"#),

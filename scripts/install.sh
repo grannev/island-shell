@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 cargo build --release
 install -Dm755 target/release/island-shell "$HOME/.local/bin/island-shell"
 install -Dm755 scripts/island-screenshot.sh "$HOME/.local/bin/island-screenshot"
+install -Dm755 scripts/island-screenshot-region.sh "$HOME/.local/bin/island-screenshot-region"
 # a niri session with the island as its shell, from a TTY (see the script)
 install -Dm755 scripts/startniri "$HOME/.local/bin/startniri"
 install -Dm644 shell/island.bash "$HOME/.local/share/island-shell/island.bash"

@@ -553,13 +553,19 @@ is put together: «ютуб дот ком» types `youtube.com`, «гитхаб 
 точка ком» `ivan@gmail.com` (a said dot before a top-level domain is what
 makes it an address, so «собака» and «точка» stay words elsewhere).
 
+Whole phrases in English are for the other hold: Alt with the Copilot key
+(`island-shell voice start en`) listens with Parakeet TDT 0.6B v2, which
+knows only English and so never writes it in Cyrillic; the pill says «EN».
+Each model loads on its first hold and both leave memory together when idle.
+
 Setup: `sudo sh scripts/06-npu.sh` (the NPU's user-space driver, the
 `render` group, `wtype`; log in again), then `sh scripts/voice-setup.sh` (a
 venv with OpenVINO under `~/.local/share/island-shell/ai/`, the model in
 `~/.cache/island-shell/models/`, one compile so the first hold is quick) and
 the key binding — niri: `Mod+Shift+XF86TouchpadOff repeat=false { spawn
 "island-shell" "voice" "start"; }`, sway: `bindsym --no-repeat
-$mod+Shift+XF86TouchpadOff exec island-shell voice start`. The helper
+$mod+Shift+XF86TouchpadOff exec island-shell voice start` (and the same with
+Alt and `voice start en` for the English hold). The helper
 (`ai/island_ai.py`) is started by the island on the first hold and keeps the
 model ~5 minutes after the last one; without the NPU it falls back to the
 CPU and the pill says «CPU».
@@ -580,6 +586,11 @@ the voice input's (`sh scripts/voice-setup.sh` fetches the models); the
 binding — niri: `Mod+Ctrl+Shift+XF86TouchpadOff repeat=false { spawn
 "island-shell" "ocr"; }`, sway: `bindsym --no-repeat
 $mod+Ctrl+Shift+XF86TouchpadOff exec island-shell ocr`.
+
+Ctrl+Shift+S is the same rectangle for a screenshot
+(`island-screenshot-region`, installed to `~/.local/bin`): the dragged part
+of the screen is saved to `~/Pictures/Screenshots`, flies into the island as
+a thumbnail and is copied to the clipboard. Mod+Print stays the whole screen.
 
 ## Performance
 

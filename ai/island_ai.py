@@ -3,6 +3,7 @@
 The island starts it as a child and talks JSON lines over stdin / stdout:
 
   in:  {"cmd":"start","id":N}  begin capturing from the microphone
+       ("lang":"en": for the English model rather than the multilingual one)
        {"cmd":"stop","id":N}   end it and recognise what was said
        {"cmd":"cancel","id":N} end it and forget it
        {"cmd":"config","device":"NPU","idle_unload":300}
@@ -15,7 +16,7 @@ The island starts it as a child and talks JSON lines over stdin / stdout:
 
 The model loads on the first start (capture begins at once, so nothing said
 while it loads is lost) and is dropped after idle_unload seconds unused.
-Debugging: --file <wav> recognises a file; --selftest compiles the model
+Debugging: --file <wav> [device] [en] recognises a file; --selftest compiles the model
 and recognises a second of silence; --ocr <picture> [device] reads one;
 --ocr-selftest compiles the reader's models.
 """
@@ -40,6 +41,9 @@ except ImportError:  # reported by preflight(), not a crash
 SR = 16000
 MIN_AUDIO = 0.2
 MODELS = os.path.expanduser("~/.cache/island-shell/models/parakeet-tdt-0.6b-v3-ov")
+# English only: for a hold that asks for it (the multilingual model writes
+# English said with an accent in Cyrillic)
+MODELS_EN = os.path.expanduser("~/.cache/island-shell/models/parakeet-tdt-0.6b-v2-ov")
 CACHE = os.path.expanduser("~/.cache/island-shell/ov")
 APP_NAME = "island-voice"
 # a capture nobody stopped ends by itself (the island stops a hold at 60 s)
@@ -130,23 +134,27 @@ class FileCapture:
 class Helper:
     def __init__(self, recogniser_factory, capture_factory, out, threaded=True,
                  cache_empty=None, clock=time.monotonic, missing=None,
-                 reader_factory=None, reader_missing=None):
-        self.recogniser_factory = recogniser_factory
+                 reader_factory=None, reader_missing=None,
+                 english_factory=None, english_missing=None):
+        # a model for each language a hold may ask for, loaded on first use
+        self.factories = {"multi": recogniser_factory, "en": english_factory}
+        self.models = {}
+        self.devices = {}
+        self.lang = "multi"
         self.capture_factory = capture_factory
         self.out = out
         self.clock = clock
         self.cache_empty = cache_empty or (lambda: not glob.glob(os.path.join(CACHE, "*.blob")))
         self.device = "NPU"
         self.idle_unload = 300.0
-        self.recogniser = None
-        self.loaded_on = None
-        self.loading = False
-        self.load_error = None
+        self.loading = set()
+        self.load_errors = {}
         self.last_used = clock()
         self.current = None
         self.capture = None
         self.capture_started = 0.0
         self.missing = list(missing or [])
+        self.english_missing = list(english_missing or [])
         # reading text off the screen: its own models, loaded on first use
         self.reader_factory = reader_factory
         self.reader_missing = list(reader_missing or [])
@@ -183,29 +191,34 @@ class Helper:
             if self.capture is not None:
                 self.capture.cancel()
                 self.capture = None
-            if self.missing:
-                self.out({"ev": "error", "id": msg["id"], "reason": "setup:" + ",".join(self.missing)})
+            lang = "en" if msg.get("lang") == "en" else "multi"
+            missing = self.missing + (self.english_missing if lang == "en" else [])
+            if lang == "en" and self.factories["en"] is None:
+                missing = missing or ["model-en"]
+            if missing:
+                self.out({"ev": "error", "id": msg["id"], "reason": "setup:" + ",".join(missing)})
                 return
+            self.lang = lang
             self.current = msg["id"]
             ident = self.current
             self.capture_started = self.clock()
             self.capture = self.capture_factory(
                 lambda rms: self.out({"ev": "level", "id": ident, "rms": round(rms, 3)}))
             self.last_used = self.clock()
-            if self.recogniser is None and not self.loading:
-                self.loading = True
-                self._run(self._load)
+            if lang not in self.models and lang not in self.loading:
+                self.loading.add(lang)
+                self._run(lambda: self._load(lang))
         elif cmd == "stop":
             if msg.get("id") != self.current or self.capture is None:
                 return
-            ident, capture = self.current, self.capture
+            ident, capture, lang = self.current, self.capture, self.lang
             self.current, self.capture = None, None
             audio = capture.stop()
             self.last_used = self.clock()
             if len(audio) < MIN_AUDIO * SR:
                 self.out({"ev": "error", "id": ident, "reason": "empty"})
                 return
-            self._run(lambda: self._recognise(ident, audio), ident)
+            self._run(lambda: self._recognise(ident, audio, lang), ident)
         elif cmd == "cancel":
             if msg.get("id") == self.current and self.capture is not None:
                 self.capture.cancel()
@@ -250,38 +263,38 @@ class Helper:
                 except OSError:
                     pass
 
-    def _load(self):
+    def _load(self, lang):
         first = self.cache_empty()
         wanted = "NPU" if self.device == "auto" else self.device
         self.out({"ev": "state", "state": "loading", "device": wanted, "first": first})
         error = None
         for device in dict.fromkeys([wanted, "CPU"]):
             try:
-                self.recogniser = self.recogniser_factory(device)
-                self.loaded_on = device
+                self.models[lang] = self.factories[lang](device)
+                self.devices[lang] = device
                 break
             except Exception as e:
                 error = f"{device}: {e}"
-        self.loading = False
-        self.load_error = error
-        if self.recogniser is None:
+        self.loading.discard(lang)
+        self.load_errors[lang] = error
+        if lang not in self.models:
             self.out({"ev": "error", "id": None, "reason": error})
             return
-        self.out({"ev": "state", "state": "ready", "device": self.loaded_on, "first": False})
+        self.out({"ev": "state", "state": "ready", "device": self.devices[lang], "first": False})
 
-    def _recognise(self, ident, audio):
-        if self.recogniser is None:
-            if not self.loading:
-                self.loading = True
-                self._load()
-            if self.recogniser is None:
-                self.out({"ev": "error", "id": ident, "reason": self.load_error or "no recogniser"})
+    def _recognise(self, ident, audio, lang="multi"):
+        if lang not in self.models:
+            if lang not in self.loading:
+                self.loading.add(lang)
+                self._load(lang)
+            if lang not in self.models:
+                self.out({"ev": "error", "id": ident, "reason": self.load_errors.get(lang) or "no recogniser"})
                 return
         started = time.perf_counter()
-        text = self.recogniser(audio)
+        text = self.models[lang](audio)
         ms = int((time.perf_counter() - started) * 1000)
         self.last_used = self.clock()
-        self.out({"ev": "text", "id": ident, "text": text, "device": self.loaded_on, "ms": ms})
+        self.out({"ev": "text", "id": ident, "text": text, "device": self.devices[lang], "ms": ms})
 
     def tick(self):
         """End a forgotten capture; drop the model after idle_unload
@@ -290,10 +303,11 @@ class Helper:
             self.capture.cancel()
             self.out({"ev": "error", "id": self.current, "reason": "timeout"})
             self.current, self.capture = None, None
-        if (self.recogniser is not None and self.capture is None and self.busy == 0
+        if (self.models and self.capture is None and self.busy == 0
                 and self.clock() - self.last_used > self.idle_unload):
-            self.recogniser = None
-            self.out({"ev": "state", "state": "unloaded", "device": self.loaded_on, "first": False})
+            device = next(iter(self.devices.values()), None)
+            self.models.clear()
+            self.out({"ev": "state", "state": "unloaded", "device": device, "first": False})
         if (self.reader is not None and self.busy == 0
                 and self.clock() - self.last_used > self.idle_unload):
             self.reader = None
@@ -308,6 +322,20 @@ def parakeet_factory(device):
     # the first inference pays for allocations; pay it while loading
     rec(np.zeros(SR, np.float32))
     return rec
+
+
+def english_factory(device):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from parakeet import Parakeet
+
+    rec = Parakeet(device, MODELS_EN, CACHE, vocab="parakeet_vocab.json")
+    rec(np.zeros(SR, np.float32))
+    return rec
+
+
+def english_missing(models=MODELS_EN):
+    found = all(os.path.exists(os.path.join(models, f)) for f in ("parakeet_encoder.xml", "parakeet_encoder.bin"))
+    return [] if found else ["model-en"]
 
 
 def ocr_factory(device):
@@ -335,7 +363,9 @@ def main():
     args = sys.argv[1:]
     if args and args[0] in ("--file", "--selftest"):  # (voice)
         rec_started = time.perf_counter()
-        rec = parakeet_factory(args[2] if len(args) > 2 else "NPU")
+        english = args[-1] == "en"
+        args = args[:-1] if english else args
+        rec = (english_factory if english else parakeet_factory)(args[2] if len(args) > 2 else "NPU")
         print(f"load {time.perf_counter() - rec_started:.2f} s on {rec.device}", flush=True)
         audio = FileCapture(args[1]).stop() if args[0] == "--file" else np.zeros(SR, np.float32)
         t = time.perf_counter()
@@ -361,7 +391,8 @@ def main():
         return
 
     serve(Helper(parakeet_factory, PwCapture, out, missing=preflight(),
-                 reader_factory=ocr_factory, reader_missing=ocr_missing()), sys.stdin)
+                 reader_factory=ocr_factory, reader_missing=ocr_missing(),
+                 english_factory=english_factory, english_missing=english_missing()), sys.stdin)
 
 
 def serve(helper, stream):

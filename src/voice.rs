@@ -80,11 +80,13 @@ pub struct Voice {
     first_compile: bool,
     /// this request reads the screen rather than listens
     reading: bool,
+    /// this hold is for the English model
+    english: bool,
 }
 
 impl Default for Voice {
     fn default() -> Self {
-        Voice { id: 0, phase: Phase::Idle, started: 0.0, since: 0.0, focus: false, bars: Vec::new(), caption: None, outcome: None, first_compile: false, reading: false }
+        Voice { id: 0, phase: Phase::Idle, started: 0.0, since: 0.0, focus: false, bars: Vec::new(), caption: None, outcome: None, first_compile: false, reading: false, english: false }
     }
 }
 
@@ -108,7 +110,13 @@ impl Voice {
         self.bars.clear();
         self.outcome = None;
         self.reading = false;
+        self.english = false;
         self.id
+    }
+
+    /// This hold is for the English model (said in the pill's corner).
+    pub fn english(&mut self, on: bool) {
+        self.english = on;
     }
 
     /// A picture of the screen went to be read: a new request, waiting for
@@ -224,9 +232,10 @@ impl Voice {
         };
     }
 
-    #[cfg(test)]
+    /// The pill's corner: what the model is doing, else the language
+    /// when it is not the usual one.
     pub fn caption(&self) -> Option<&str> {
-        self.caption.as_deref()
+        self.caption.as_deref().or(self.english.then_some("EN"))
     }
 
     /// Text came for request `id`; false when it is not the one awaited.
@@ -334,7 +343,7 @@ impl Voice {
                 }
                 // the bars sit in the middle of what the caption leaves
                 let mut right = x0 + w - 16.0;
-                if let Some(caption) = &self.caption {
+                if let Some(caption) = self.caption() {
                     let layout = renderer.layout(cr, caption, Font::Tiny);
                     let (_, ext) = layout.pixel_extents();
                     right -= ext.width() as f64;
@@ -581,6 +590,23 @@ mod tests {
         // a hold after it is speech again
         v.start(6.0);
         assert!(!v.reading());
+    }
+
+    #[test]
+    fn an_english_hold_says_so() {
+        let mut v = Voice::default();
+        v.start(0.0);
+        assert_eq!(v.caption(), None);
+        v.english(true);
+        assert_eq!(v.caption(), Some("EN"));
+        // what the model is doing comes first
+        v.state(true, false, false);
+        assert_eq!(v.caption(), Some("загрузка…"));
+        v.state(false, false, false);
+        assert_eq!(v.caption(), Some("EN"));
+        // the next hold is the usual one again
+        v.start(5.0);
+        assert_eq!(v.caption(), None);
     }
 
     #[test]

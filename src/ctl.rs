@@ -163,6 +163,8 @@ impl Command {
             ["task", rest @ ..] => Command::Task(crate::tasks::parse(rest, false)?),
             ["progress", rest @ ..] => Command::Task(crate::tasks::parse(rest, true)?),
             ["voice", action @ ("start" | "stop" | "cancel")] => Command::Voice(action.to_string()),
+            // a hold for the English model
+            ["voice", "start", "en"] => Command::Voice("start en".into()),
             ["ocr"] | ["screen-text"] => Command::ScreenText(None),
             ["ocr", path @ ..] => Command::ScreenText(Some(PathBuf::from(path.join(" ")))),
             ["quit"] => Command::Quit,
@@ -271,6 +273,8 @@ mod tests {
         assert_eq!(Command::parse("voice start"), Some(Command::Voice("start".into())));
         assert_eq!(Command::parse("voice stop"), Some(Command::Voice("stop".into())));
         assert_eq!(Command::parse("voice cancel"), Some(Command::Voice("cancel".into())));
+        assert_eq!(Command::parse("voice start en"), Some(Command::Voice("start en".into())));
+        assert_eq!(Command::parse("voice start de"), None);
         assert_eq!(Command::parse("ocr"), Some(Command::ScreenText(None)));
         assert_eq!(Command::parse("screen-text"), Some(Command::ScreenText(None)));
         assert_eq!(Command::parse("ocr /tmp/a picture.png"), Some(Command::ScreenText(Some("/tmp/a picture.png".into()))));

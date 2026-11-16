@@ -43,8 +43,18 @@ def owned(spans, n):
     return out
 
 
+def fit(feats, frames):
+    """Mel features [1, bands, n] as the encoder's fixed [1, bands, frames]."""
+    n = feats.shape[2]
+    if n == frames:
+        return feats
+    out = np.zeros((feats.shape[0], feats.shape[1], frames), np.float32)
+    out[:, :, :min(n, frames)] = feats[:, :, :frames]
+    return out
+
+
 class Parakeet:
-    def __init__(self, device, models, cache):
+    def __init__(self, device, models, cache, vocab="parakeet_v3_vocab.json"):
         import openvino as ov
 
         core = ov.Core()
@@ -54,10 +64,17 @@ class Parakeet:
         self.enc = core.compile_model(os.path.join(models, "parakeet_encoder.xml"), device)
         self.dec = core.compile_model(os.path.join(models, "parakeet_decoder.xml"), "CPU")
         self.joint = core.compile_model(os.path.join(models, "parakeet_joint.xml"), "CPU")
-        with open(os.path.join(models, "parakeet_v3_vocab.json"), encoding="utf-8") as f:
+        with open(os.path.join(models, vocab), encoding="utf-8") as f:
             vocab = json.load(f)
         self.vocab = [vocab[str(i)] for i in range(len(vocab))]
-        self.blank = len(self.vocab)
+        # the joint's output is the tokens, the blank and the durations (the
+        # English model's vocabulary file lists more entries than it has tokens)
+        self.blank = self.joint.output(0).shape[-1] - len(DURATIONS) - 1
+        # a mel model of any length (the English one) normalises over all it
+        # is given, silence too: it gets the audio alone, and its features
+        # are padded; the fixed one takes the padded window and its length
+        self.mel_fixed = self.mel.input(0).partial_shape.is_static
+        self.frames = self.enc.input(0).shape[2]
 
     def __call__(self, audio):
         spans = windows(len(audio))
@@ -72,10 +89,13 @@ class Parakeet:
     def window(self, audio):
         """(token, encoder frame) pairs for up to one window of audio."""
         n = len(audio)
-        sig = np.zeros((1, WINDOW), np.float32)
-        sig[0, :n] = audio
+        if self.mel_fixed:
+            sig = np.zeros((1, WINDOW), np.float32)
+            sig[0, :n] = audio
+        else:
+            sig = np.ascontiguousarray(audio[None, :], np.float32)
         mel = self.mel([sig, np.array([n], np.int64)])
-        enc = self.enc([mel[0], mel[1].astype(np.int32)])
+        enc = self.enc([fit(mel[0], self.frames), mel[1].astype(np.int32)])
         frames = enc[0][0].T
         valid = int(enc[1][0])
         h = np.zeros((2, 1, 640), np.float32)

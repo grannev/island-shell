@@ -11,7 +11,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import island_ai  # noqa: E402
-from parakeet import owned, windows  # noqa: E402
+from parakeet import fit, owned, windows  # noqa: E402
 
 SR = 16000
 
@@ -59,6 +59,75 @@ class Harness:
 
     def of(self, kind):
         return [e for e in self.events if e["ev"] == kind]
+
+
+class English(unittest.TestCase):
+    """A hold may ask for the English model («lang»: "en")."""
+
+    def helper(self, missing=()):
+        self.events, self.loads = [], []
+        self.now = 100.0
+
+        def make(tag, text):
+            def factory(device):
+                self.loads.append((tag, device))
+                return lambda audio: text
+            return factory
+
+        return island_ai.Helper(make("multi", "привет"), lambda on_level: FakeCapture(1.0), self.events.append,
+                                threaded=False, cache_empty=lambda: False, clock=lambda: self.now,
+                                english_factory=make("en", "hello"), english_missing=list(missing))
+
+    def texts(self):
+        return [e["text"] for e in self.events if e["ev"] == "text"]
+
+    def test_an_english_hold_uses_the_english_model(self):
+        helper = self.helper()
+        helper.handle({"cmd": "start", "id": 1, "lang": "en"})
+        helper.handle({"cmd": "stop", "id": 1})
+        self.assertEqual(self.loads, [("en", "NPU")])
+        self.assertEqual(self.texts(), ["hello"])
+
+    def test_each_language_keeps_its_model(self):
+        helper = self.helper()
+        for ident, lang in ((1, None), (2, "en"), (3, None), (4, "en")):
+            helper.handle({"cmd": "start", "id": ident, **({"lang": lang} if lang else {})})
+            helper.handle({"cmd": "stop", "id": ident})
+        self.assertEqual(self.loads, [("multi", "NPU"), ("en", "NPU")])
+        self.assertEqual(self.texts(), ["привет", "hello", "привет", "hello"])
+
+    def test_a_missing_english_model_is_named(self):
+        helper = self.helper(missing=["model-en"])
+        helper.handle({"cmd": "start", "id": 1, "lang": "en"})
+        self.assertEqual([e for e in self.events if e["ev"] == "error"], [{"ev": "error", "id": 1, "reason": "setup:model-en"}])
+        self.assertEqual(self.loads, [])
+        helper.handle({"cmd": "start", "id": 2})
+        helper.handle({"cmd": "stop", "id": 2})
+        self.assertEqual(self.texts(), ["привет"])
+
+    def test_both_models_leave_when_idle(self):
+        helper = self.helper()
+        for ident, lang in ((1, None), (2, "en")):
+            helper.handle({"cmd": "start", "id": ident, **({"lang": lang} if lang else {})})
+            helper.handle({"cmd": "stop", "id": ident})
+        self.now += helper.idle_unload + 1
+        helper.tick()
+        helper.handle({"cmd": "start", "id": 3, "lang": "en"})
+        self.assertEqual(self.loads, [("multi", "NPU"), ("en", "NPU"), ("en", "NPU")])
+
+
+class Features(unittest.TestCase):
+    def test_features_are_padded_to_the_encoders_window(self):
+        feats = np.ones((1, 128, 328), np.float32)
+        out = fit(feats, 1501)
+        self.assertEqual(out.shape, (1, 128, 1501))
+        self.assertEqual(float(out[0, :, :328].min()), 1.0)
+        self.assertEqual(float(np.abs(out[0, :, 328:]).max()), 0.0)
+
+    def test_features_of_a_full_window_pass_through(self):
+        feats = np.ones((1, 128, 1501), np.float32)
+        self.assertIs(fit(feats, 1501), feats)
+        self.assertEqual(fit(np.ones((1, 128, 1502), np.float32), 1501).shape, (1, 128, 1501))
 
 
 class Windows(unittest.TestCase):

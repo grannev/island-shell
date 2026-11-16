@@ -2385,7 +2385,8 @@ impl App {
         use crate::voice::Outcome;
         use crate::voice_worker::Cmd;
         match action {
-            "start" => {
+            "start" | "start en" => {
+                let english = action == "start en";
                 if !self.island.config.voice {
                     return "error: voice input is off (island-shell set voice on)".into();
                 }
@@ -2403,9 +2404,10 @@ impl App {
                     self.island.close_activity_panel(now);
                 }
                 let id = self.island.voice.start(now);
+                self.island.voice.english(english);
                 let (device, idle) = (self.island.config.voice_device.clone(), self.island.config.voice_idle_unload);
                 self.voice.configure(&device, idle);
-                match self.voice.send(Cmd::Start(id)) {
+                match self.voice.send(if english { Cmd::StartEnglish(id) } else { Cmd::Start(id) }) {
                     Ok(()) => {}
                     Err(e) if e == "setup" => self.island.voice_finish(setup_help(), now),
                     Err(e) => self.island.voice_finish(Outcome::Failed(e), now),
@@ -2430,7 +2432,7 @@ impl App {
                 self.voice_cancel(now);
                 "ok".into()
             }
-            _ => "error: expected start, stop or cancel".into(),
+            _ => "error: expected start [en], stop or cancel".into(),
         }
     }
 
@@ -2561,7 +2563,13 @@ impl App {
                 if current {
                     let reading = self.island.voice.reading();
                     let outcome = if reason.starts_with("setup:") {
-                        if reading { read_help() } else { setup_help() }
+                        if reading {
+                            read_help()
+                        } else if reason.ends_with("model-en") {
+                            Outcome::Help { title: "Английская модель не установлена".into(), detail: crate::voice_worker::setup_hint() }
+                        } else {
+                            setup_help()
+                        }
                     } else if reason == "empty" {
                         Outcome::Failed(if reading { "Текст не найден" } else { "Не расслышал" }.into())
                     } else if reason == "timeout" {
