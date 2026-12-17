@@ -3021,32 +3021,18 @@ impl Island {
         true
     }
 
-    /// A job request from the control socket.
-    pub fn task(&mut self, request: tasks::Request, now: Time) -> Result<String, String> {
-        let outcome = self.tasks.apply(request, now)?;
-        let reply = match outcome {
-            tasks::Outcome::Listed(text) => return Ok(text),
-            tasks::Outcome::Ended { announce: true } => {
-                self.show_tasks(now);
-                "ok".into()
-            }
-            _ => "ok".into(),
-        };
-        self.sync(now);
-        Ok(reply)
+    /// Accept legacy task commands without showing execution statuses.
+    pub fn task(&mut self, request: tasks::Request, _now: Time) -> Result<String, String> {
+        Ok(if matches!(request.op, tasks::Op::List) { String::new() } else { "ok".into() })
     }
 
     /// The running jobs' owner processes (to notice one that is gone).
     pub fn task_owners(&self) -> Vec<(String, u32)> {
-        self.tasks.owners()
+        Vec::new()
     }
 
     /// A job's owner exited without ending it.
-    pub fn task_orphaned(&mut self, id: &str, now: Time) {
-        if let Some(tasks::Outcome::Ended { announce }) = self.tasks.orphaned(id, now) {
-            if announce { self.show_tasks(now); }
-            self.sync(now);
-        }
+    pub fn task_orphaned(&mut self, _id: &str, _now: Time) {
     }
 
     fn tasks_pill_shown(&self) -> bool {
@@ -6276,6 +6262,22 @@ impl Renderer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn task_commands_do_not_create_execution_statuses() {
+        let mut island = Island::new(Config::default());
+        let request = crate::tasks::Request {
+            id: "build".into(),
+            op: crate::tasks::Op::Start { title: "Build".into(), after: 0.0 },
+            owner: Some(42),
+        };
+        assert_eq!(island.task(request, 1.0), Ok("ok".into()));
+        assert!(island.tasks.is_empty());
+        assert!(island.task_owners().is_empty());
+        assert_eq!(island.task(crate::tasks::Request {
+            id: String::new(), op: crate::tasks::Op::List, owner: None,
+        }, 2.0), Ok(String::new()));
+    }
+
     /// Settle `island` and paint it over a desktop-coloured background into
     /// target/gallery/<name>.png, cropped to what it drew.
     fn gallery_shot(name: &str, island: &mut Island, t: Time) {

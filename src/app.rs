@@ -713,17 +713,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             app.after_change();
         }
     })?;
-    // downloads into ~/Downloads (inotify, a thread of its own)
-    let (downloads_tx, downloads_rx) = channel::channel::<crate::downloads::Event>();
-    crate::downloads::spawn(downloads_tx);
-    loop_handle.insert_source(downloads_rx, |event, _, app: &mut App| {
-        if let channel::Event::Msg(event) = event {
-            let now = app.frame_time();
-            app.island.download_event(event, now);
-            app.after_change();
-        }
-    })?;
-
     loop_handle.insert_source(bar_rx, |event, _, app: &mut App| {
         if let channel::Event::Msg(event) = event {
             match event {

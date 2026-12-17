@@ -8,7 +8,7 @@
 //! «Пути» copies the paths, «Очистить» (on a second press) empties it.
 //!
 //! The second tab is «Загрузки»: the newest files in ~/Downloads, with
-//! downloads still running first (a ring round their icon).
+//! completed downloads shown when the tab opens.
 //!
 //! The list survives restarts in ~/.local/state/island-shell/shelf, one
 //! path a line. Scanning ~/Downloads, zipping and saving the list run on
@@ -794,9 +794,8 @@ fn draw_tile(cr: &Context, renderer: &Renderer, tx: f64, ty: f64, entry: &Entry,
     let ny = iy + ICON + 6.0;
     match running {
         Some((a, now)) => {
-            // a running download: a ring turning round its icon, and its bytes
-            let (cx, cy) = (ix + ICON / 2.0, iy + ICON / 2.0);
-            menu_style::spinner(cr, cx, cy, ICON / 2.0 + 2.0, now, alpha);
+            // retain the file size without a spinning status indicator
+            let _ = now;
             menu_style::centred(cr, renderer, &name, (tx, ny, TILE_W, lh), Font::Footnote, (1.0, 1.0, 1.0), alpha);
             let detail = crate::downloads::size_text(a.bytes);
             menu_style::centred(cr, renderer, &detail, (tx, ny + lh, TILE_W, lh), Font::Footnote, menu_style::BLUE, alpha);

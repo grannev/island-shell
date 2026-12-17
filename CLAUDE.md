@@ -169,9 +169,8 @@ second to answer and is never asked. Never edit ~/.local/bin/startway.
 Live activities are native too: volume and brightness sliders, charging
 and low-battery states, Bluetooth and Wi-Fi connection changes, screenshot
 thumbnails, and a compact clickable countdown / Pomodoro beside the clock.
-Jobs from `island-shell task|progress|run` (`src/tasks.rs`) are a ring
-beside the clock and an unfolding pill; a job ends as interrupted when its
-owner process exits (checked once a second, outside painting).
+Job statuses from `island-shell task|progress|run` (`src/tasks.rs`) are
+disabled at runtime; legacy commands are accepted without drawing a status.
 An orange dot shows while an application records from a microphone (sink
 monitors such as cava excluded), and mic mute changes get a short pill.
 Screen recording (`src/recorder.rs`, wf-recorder) counts down 3-2-1, shows a
@@ -310,8 +309,8 @@ a drag unfolded it, so no keyboard grab or outside catcher) takes
 text/uri-list drops on the island (wl_data_device in app.rs, copy action
 only) and drags tiles out (a DragSource from the press serial, icon on a
 viewport-scaled surface); its second tab lists ~/Downloads.
-`src/downloads.rs` watches ~/Downloads with inotify (polling sizes only
-while a .part/.crdownload exists) and feeds the island's tasks.
+The downloads tab scans ~/Downloads when opened. Live browser downloads
+are no longer watched or fed into the island's tasks.
 The companion (`src/mascot.rs`, compact key `mascot`, the Control Center's
 «Друг» tile) lives at the line's left end: blinks / glances on deadlines
 only, reactions queued in `Island::mascot_react` until a pill leaves the

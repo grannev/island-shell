@@ -75,40 +75,11 @@ shows a short pill: the microphone symbol bounces, struck through on red
 when muted. With the Control Center open, its own microphone button shows
 the change instead.
 
-**Jobs** from anywhere become live activities. A running job is a small
-ring beside the clock: it fills with the job's percentage, or an arc turns
-beside the time it has been running when the job does not say how far it
-is. When other jobs are running too, a «+N» follows the value. A click on the
-ring unfolds every job into a pill: a ring well, the title, its status line,
-the percentage and a progress bar. Click the pill to fold it again;
-it stays open while the pointer rests on it. A job that ends turns its ring
-into a green tick («Готово») or a red cross («Ошибка»), which stays for four
-seconds. A job that ran for three seconds or more also unfolds the pill
-with its outcome and duration, even over a fullscreen window:
-
-    island-shell run -- cargo build --release   # the command, as a job
-    island-shell run --title "Бэкап" -- rsync -a ~/docs /mnt/backup
-    island-shell progress "Копирование" 40%     # start/update; 100% ends it
-    island-shell task start build "Сборка"      # explicit control by ID
-    island-shell task set build 60% linking     # percentage and/or detail
-    island-shell task done build | task fail build disk full
-    island-shell task cancel build | task list
-
-In bash, every command can be a job without `run`: `scripts/install.sh`
-installs `shell/island.bash`, and a line in `~/.bashrc` sources it. A
-command still running after 10 seconds (`ISLAND_JOB_AFTER`) shows its ring,
-titled with the command, and ends with a tick or with «код N»/«прервано».
-Quick commands never appear. The hook only tells the island when a command
-starts and ends; it starts no background process. Editors, pagers, `ssh`,
-`tmux` and other interactive programs (`ISLAND_JOB_IGNORE`) are left out.
-
-`run` passes the command's input, output and exit status through untouched.
-A failure shows «код N», or «прервано» when the command was killed by a
-signal; without a running island the command simply runs. Every job belongs to
-the process that started it: the calling shell or script for `task` and
-`progress`, the `run` wrapper itself for `run`. When that process exits without
-ending the job, the job ends as «прервано». Pass `--pid=<pid>` right
-after `task`/`progress` to name another owner; `--pid=0` detaches the job.
+**Job statuses are disabled.** Shell commands and browser downloads no longer
+create a ring, counter, or completion pill. The legacy `task` and `progress`
+commands are accepted without displaying a status; `run` still executes its
+command and preserves its exit status. The installed `island.bash` is a stub
+so existing `~/.bashrc` lines remain harmless.
 
 A right click on the clock unfolds the **calendar**. It shows the month,
 weeks starting on Monday, with weekends dimmer and today on a red disc.
@@ -691,19 +662,14 @@ the file's icon (pictures as thumbnails) and name; a click opens the file,
 a tile dragged out goes to wherever it is dropped (the shelf folds out of
 the way, the file's icon rides under the pointer), and the × on a hovered
 tile takes it off. «Сжать» packs everything into `~/Downloads/Полка
-<time>.zip` (a job ring while it works; the archive joins the shelf),
+<time>.zip` (the archive joins the shelf when ready),
 «Пути» copies the paths, the bin empties it on a second press. The list
 is kept in `~/.local/state/island-shell/shelf`. Open it by hand from the
 sections gallery («Полка»), mod+s or `island-shell shelf`.
 
 **Downloads**: the shelf's second tab («Загрузки», also in the gallery and
-`island-shell downloads`) shows the newest files in `~/Downloads`, running
-downloads first with a turning ring. A download in progress — Firefox's
-`.part` or Chromium's `.crdownload` beside the file it becomes, watched
-with inotify — is also a job ring beside the clock with its size and
-speed («734 МБ · 4,2 МБ/с»; browsers do not tell the total), ending in a
-tick («Загружено») when the partial becomes its file, or a cross when it
-vanishes without one.
+`island-shell downloads`) shows recent completed files in `~/Downloads`.
+Current browser transfers are not tracked or shown as statuses.
 
 **The companion** (`mascot`, after Vorssaint's): a small coral capsule with
 two soft black eyes at the left end of the closed line. It blinks now and
@@ -768,7 +734,7 @@ while the compact island remains hidden.
     src/iconload.rs icon-theme lookup and loading
     src/nvim.rs     the Neovim protocol, its state and the calls back into it
     src/editor.rs   the mode chip and the editor panel
-    src/tasks.rs    jobs from task/progress/run: the ring, the pill, owners
+    src/tasks.rs    legacy task status model (disabled at runtime)
     src/calendar.rs the month sheet: dates, grid, selection, month motion
     src/calc.rs     the launcher's answers: arithmetic, units, currencies
     src/clipboard.rs  wl-copy and the cliphist history for "clip:"
@@ -781,7 +747,7 @@ while the compact island remains hidden.
     src/weather.rs  open-meteo forecast for the calendar, sky symbols
     nvim/           the companion plugin (lua/island.lua), a lazy.nvim `dir`
     scripts/        install.sh, island-cmd.sh (the sway bindings' entry)
-    shell/          island.bash: long shell commands as live activities
+    shell/          island.bash: compatibility stub for existing bash setups
     systemd/        the user service
     examples/icons.rs  renders the icon set to a PNG for eyeballing
     examples/apps.rs   lists what the launcher would show, with icon sizes
