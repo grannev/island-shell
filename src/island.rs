@@ -1905,7 +1905,7 @@ impl Island {
         }
         // An activity that waited for Touch ID or the launcher gets the
         // pill before an ordinary notification.
-        if self.auth.is_none() && self.launcher.is_none() && !self.center.open && self.activity.is_none() {
+        if self.auth.is_none() && self.launcher.is_none() && !self.keyboard_panel_open() && self.activity.is_none() {
             if let Some(event) = self.activity_queued.take() {
                 self.show_activity(event, now);
                 changed = true;
@@ -2574,6 +2574,11 @@ impl Island {
     }
 
     pub fn live_activity(&mut self, event: activity::Event, now: Time) {
+        // Acknowledge the capture immediately, even when its thumbnail
+        // has to wait for the keyboard panel to close.
+        if matches!(event, activity::Event::Screenshot { .. }) && self.config.edge_light {
+            self.curtain.shutter(now);
+        }
         {
             use crate::mascot::Reaction;
             let reaction = match &event {
@@ -2671,11 +2676,6 @@ impl Island {
                 self.sync(now);
                 return;
             }
-        }
-        // the shutter blinks as the shot lands (after the capture: it is
-        // never in the picture)
-        if matches!(event, activity::Event::Screenshot { .. }) && self.config.edge_light {
-            self.curtain.shutter(now);
         }
         if matches!(event, activity::Event::Screenshot { .. }) {
             self.activity_art.clear();
@@ -7158,6 +7158,22 @@ mod tests {
             island.close_activity_panel(31.0);
             island.advance(32.0);
         }
+    }
+
+    #[test]
+    fn screenshot_flashes_once_while_the_menu_keeps_focus() {
+        let mut island = Island::new(Config::default());
+        island.open_quick_menu(10.0);
+        let shot = activity::Event::Screenshot { path: "/tmp/shot.png".into() };
+        island.live_activity(shot.clone(), 11.0);
+        assert!(island.curtain.is_animating(11.05));
+        island.advance(12.0);
+        assert!(island.quick_menu_open());
+        assert_eq!(island.activity_queued, Some(shot.clone()));
+        island.close_quick_menu(12.1);
+        island.advance(12.2);
+        assert_eq!(island.activity.unwrap().event, shot);
+        assert!(!island.curtain.is_animating(12.2));
     }
 
     #[test]

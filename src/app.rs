@@ -3765,6 +3765,10 @@ impl App {
     }
 }
 
+fn screenshot_shortcut(key: Keysym, mods: &Modifiers) -> bool {
+    key == Keysym::Print && mods.logo && !mods.ctrl && !mods.alt && !mods.shift
+}
+
 impl KeyboardHandler for App {
     fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {
         self.keyboard_in = true;
@@ -3790,6 +3794,12 @@ impl KeyboardHandler for App {
     }
 
     fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        // Exclusive layer focus takes Mod+Print away from the compositor.
+        // Capture the open sheet once, before routing keys to any menu.
+        if screenshot_shortcut(event.keysym, &self.modifiers) {
+            crate::recorder::screenshot(std::time::Duration::ZERO);
+            return;
+        }
         // while the Copilot key is held, Escape calls it off; other keys
         // are not the launcher's
         if self.island.voice.wants_keyboard() {
@@ -4055,6 +4065,18 @@ smithay_client_toolkit::delegate_dispatch2!(App);
 #[cfg(test)]
 mod tests {
     use super::with_setting;
+
+    #[test]
+    fn only_mod_print_captures_the_open_panel() {
+        use super::{Keysym, Modifiers, screenshot_shortcut};
+        let mut mods = Modifiers::default();
+        assert!(!screenshot_shortcut(Keysym::Print, &mods));
+        mods.logo = true;
+        assert!(screenshot_shortcut(Keysym::Print, &mods));
+        assert!(!screenshot_shortcut(Keysym::Return, &mods));
+        mods.shift = true;
+        assert!(!screenshot_shortcut(Keysym::Print, &mods));
+    }
 
     #[test]
     fn a_setting_is_replaced_in_place_or_added() {
