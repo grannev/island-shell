@@ -125,23 +125,22 @@ back in quickly when the page closes. Left: Sections, Search and Timer;
 right: Notifications, Sound and Calendar. The page showing is lit; a click on
 another button morphs the island into that page. **Sections** (the grid
 button, or `island-shell sections`) is Vorssaint's gallery of destinations:
-ten tiles (Control Center, Sound, Calendar, Notifications, Timer, Wi-Fi,
-Bluetooth, Search, Files and Clipboard — the last two open the launcher with
-`file:` / `clip:` typed), the calendar's symbol red and the timer's orange,
-the timer and notifications with their state under the name; the arrow keys
-walk them and Enter opens one. Under the cards, a rail of thirteen round shortcut tiles, five to a
-row with the short last row centred
-(a 40 px well over a one-line label, a light wash and a small lift under
-the pointer; a tile that is on takes its colour): Wi-Fi, Bluetooth, Timer
-(its remaining time in orange while it runs), Notifications (the unread
-count, red), Do Not Disturb (purple), Night mode (orange), Search (the
-launcher), Screenshot (the menu folds away first, then
-`~/.config/sway/scripts/screenshot.sh` — or the island's `island-screenshot` —
-saves the whole screen, copies it and flies the thumbnail in), Record, the
-keyboard layout (click for the next one), Lock (`loginctl
-lock-session`), Sleep (`systemctl suspend`) and Log out (sway `exit`,
-only on a second press within three seconds — the button turns red and
-asks «Точно?»). While the menu is open, volume and brightness keys move its
+Control Center, Calendar, Notifications, Timer, Search, Files, Clipboard,
+Notes, Shelf, Downloads and Settings. Files and Clipboard open the launcher
+with `file:` and `clip:` typed. The shortcut row in Control Center contains
+Wi-Fi, Bluetooth, Do Not Disturb, Night mode, Companion and Record.
+
+**Settings** («Разделы» → «Настройки») has a switch and a strength slider
+for each effect. Switches remember the last positive level. Adjustments
+apply immediately and save on release. Up and Down select a row, Left and
+Right adjust it by five percentage points, Enter or Space toggles it, and
+Backspace returns to Sections. The sliders scale the original effects from
+0 to 100%. The existing `hover` and `edge_light` switches still apply.
+
+**Mod+Print** captures the screen with the current menu visible. The frame
+blinks when the capture completes. The thumbnail waits for the menu to close.
+
+While the menu is open, volume and brightness keys move its
 sliders instead of raising an OSD. A worker thread (`src/control.rs`) does
 all reading and writing — `wpctl`, `pactl`, the backlight in sysfs (the
 video group may write it), sway IPC — and coalesces slider drags to the
@@ -622,6 +621,8 @@ at the beginning of a line or as a separate word), read at start;
                           # clock editor timer tasks record music unread dnd mic mascot
     timer_sound = on      # the timer ruler's ticks and the alarm
     screen_corners = 8    # radius of the screen's rounded corners, px (0 = square)
+    # Negative percentages keep a disabled effect's previous level.
+    effects = stretch:100,bounce:100,hover:100,morph:100,ripple:100,light:100
     edge_light = on       # light along the screen's edges (notifications, Touch ID)
     ambilight = off       # music lights the bottom edge in the cover's colour
     bar = on              # Waybar's row in the island's corner drops (off: run Waybar again)

@@ -338,14 +338,18 @@ impl Morph {
     }
 
     /// Move to `to` with the feel its direction calls for.
-    pub fn set(&mut self, to: f64, now: Time) {
+    pub fn set_scaled(&mut self, to: f64, now: Time, amount: f64) {
+        if amount == 0.0 {
+            self.set_at(to, now);
+            return;
+        }
         if self.spring.target == to {
             return;
         }
         let from = self.state(now).x;
         let feel = if to > from { self.grow } else { self.shrink };
         let feel = feel.limited((to - from).abs(), self.limit);
-        self.spring.set_with(to, feel.duration, 1.0 - feel.bounce, now);
+        self.spring.set_with(to, feel.duration * amount.max(0.1), 1.0 - feel.bounce * amount, now);
     }
 
     /// Be at `value` at once.
@@ -420,11 +424,11 @@ mod tests {
         let grow = Feel { duration: 0.44, bounce: 0.25 };
         let shrink = Feel { duration: 0.30, bounce: 0.0 };
         let mut m = Morph::new(150.0, grow, shrink, 12.0, 0.25);
-        m.set(1500.0, 0.0);
+        m.set_scaled(1500.0, 0.0, 1.0);
         let peak = (0..400).map(|i| m.state(i as f64 * 0.005).x).fold(0.0, f64::max);
         assert!(peak > 1500.5 && peak <= 1512.5, "a long travel swings at most the limit: {peak}");
         assert!(!m.is_moving(2.0) && m.state(2.0).x == 1500.0);
-        m.set(150.0, 2.0);
+        m.set_scaled(150.0, 2.0, 1.0);
         let low = (0..400).map(|i| m.state(2.0 + i as f64 * 0.005).x).fold(f64::MAX, f64::min);
         assert!(low >= 150.0, "shrinking never passes its size: {low}");
         assert!(!m.is_moving(3.0) && m.state(3.0).x == 150.0);

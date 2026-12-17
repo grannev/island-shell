@@ -111,8 +111,8 @@ Semibold 16 px white, padding 16, content-sized width; clock text
 
 The island's Control Center (shortcut modules, "Now playing" while a player
 is active, Display/Sound sliders, audio
-Sound page (outputs, per-application levels, microphone), keyboard layout, Lock/Sleep/Log out with a confirming second
-press) opens from a normal left click on the ordinary compact body;
+Sound page (outputs, per-application levels, microphone), Wi-Fi, Bluetooth,
+Do Not Disturb, Night mode, Companion and Record) opens from a normal left click on the ordinary compact body;
 `src/control.rs` is its environment worker (never block the UI on it). mod+d still opens the
 launcher directly. A right click on the clock opens the calendar sheet
 (`src/calendar.rs`), with open-meteo weather under the month (`src/weather.rs`,
@@ -123,7 +123,9 @@ activities part into Vorssaint's wings (cover and timer ring left, bars and
 orange reading right, the song's title in the middle). Open
 pages carry Vorssaint's floating drop buttons (`src/floating.rs`) on both sides;
 the grid button opens the sections gallery (`quick::View::Sections`,
-`island-shell sections`). Music controls are scoped to the equaliser (and the wings' cover) on the compact
+`island-shell sections`). Settings in the gallery opens `quick::View::Settings` for effect switches
+and strengths (`src/effects.rs`, saved by the controls worker).
+Music controls are scoped to the equaliser (and the wings' cover) on the compact
 island or the visible player panel: left play/pause, right next, middle
 previous; scrolling changes tracks only there. Explicit controls, timer,
 authentication and modal panels retain their interactions.
@@ -176,11 +178,11 @@ monitors such as cava excluded), and mic mute changes get a short pill.
 Screen recording (`src/recorder.rs`, wf-recorder) counts down 3-2-1, shows a
 red dot with its length beside the clock and flies the first frame in when done;
 without wf-recorder a press shows a pill with the install command (each press
-re-checks PATH). The Control Center's Screenshot tile folds the menu, then runs
+re-checks PATH). Mod+Print keeps the current sheet visible. If the island receives the key, it runs
 `~/.config/sway/scripts/screenshot.sh` (else `island-screenshot`) in a scope.
 Environment readers live in `src/activity.rs`; a grim wrapper is installed
 as `~/.local/bin/island-screenshot`.
-The timer opens from the island's shortcut menu as Vorssaint's timer page
+The timer opens from the sections gallery as Vorssaint's timer page
 (`src/timer_page.rs`: Timer / Pomodoro / Stopwatch, a minute ruler that drags,
 scrolls and clicks, iOS round Cancel/Pause while running, Pomodoro phases that
 wait for their start); a running session appears beside the clock; left click

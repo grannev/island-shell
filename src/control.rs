@@ -56,6 +56,7 @@ pub struct Snapshot {
 }
 
 pub enum Request {
+    SaveEffects(crate::effects::Effects),
     Refresh,
     Volume(f64),
     Brightness(f64),
@@ -161,6 +162,12 @@ impl Worker {
     /// Returns whether the menu should be refreshed afterwards.
     fn run(&mut self, request: Request) -> bool {
         match request {
+            Request::SaveEffects(effects) => {
+                if let Err(e) = crate::app::persist_setting("effects", &effects.describe()) {
+                    eprintln!("island-shell: config: {e}");
+                }
+                false
+            }
             Request::Sink(name) => {
                 run("pactl", &["set-default-sink", &name]);
                 true
@@ -348,17 +355,6 @@ fn source_label(json: &str, name: &str) -> Option<String> {
     source["description"].as_str().map(str::to_string)
 }
 
-/// A layout name as the menu says it.
-pub fn layout_label(name: &str) -> String {
-    match name {
-        "English (US)" | "English (UK)" | "English" => "English".into(),
-        "Russian" => "Русская".into(),
-        "Ukrainian" => "Українська".into(),
-        "German" => "Deutsch".into(),
-        other => other.into(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -421,7 +417,6 @@ mod tests {
         assert_eq!(sinks.len(), 2);
         assert_eq!((sinks[0].kind, sinks[0].label.as_str()), (SinkKind::Speaker, "Динамики"));
         assert_eq!((sinks[1].kind, sinks[1].label.as_str()), (SinkKind::Bluetooth, "AirPods Pro"));
-        assert_eq!(layout_label("Russian"), "Русская");
     }
 
     #[test]

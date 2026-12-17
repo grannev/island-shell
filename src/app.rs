@@ -968,9 +968,15 @@ fn config_path() -> std::path::PathBuf {
 
 /// Write `key = value` into the config file: the key's last line is
 /// replaced in place, or the line is added at the end.
-fn persist_setting(key: &str, value: &str) -> std::io::Result<()> {
+pub(crate) fn persist_setting(key: &str, value: &str) -> std::io::Result<()> {
     let path = config_path();
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    static WRITE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = WRITE.lock().unwrap();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e),
+    };
     let updated = with_setting(&text, key, value);
     if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
     let temp = path.with_extension("tmp");
@@ -1515,13 +1521,21 @@ impl App {
                 if self.island.timer_key(key, now) { self.after_change(); }
             } else if self.island.quick_menu_open() {
                 let key = match event.keysym {
+                    Keysym::Right if self.island.settings_open() => "increase",
+                    Keysym::Left if self.island.settings_open() => "decrease",
+                    Keysym::space if self.island.settings_open() => "enter",
+                    Keysym::BackSpace if self.island.settings_open() => "back",
                     Keysym::Return | Keysym::KP_Enter => "enter",
                     Keysym::Down | Keysym::Right | Keysym::Tab => "next",
                     Keysym::Up | Keysym::Left | Keysym::ISO_Left_Tab => "prev",
                     _ => "",
                 };
-                if let Some(action) = self.island.quick_key(key, now) {
+                if key == "back" {
+                    self.activate_quick_action(crate::quick::Action::Back, now);
+                } else if let Some(action) = self.island.quick_key(key, now) {
                     self.activate_quick_action(action, now);
+                } else if matches!(key, "increase" | "decrease") {
+                    self.save_effects();
                 }
                 self.after_change();
             } else {
@@ -3085,7 +3099,10 @@ impl App {
                             self.tug_replay = false;
                         }
                     }
-                    if button == BTN_LEFT && self.island.quick_release(self.clock.predict(false)) {
+                    if button == BTN_LEFT && let Some(slider) = self.island.quick_release(self.clock.predict(false)) {
+                        if matches!(slider, crate::quick::Slider::Effect(_)) {
+                            self.save_effects();
+                        }
                         changed = true;
                     }
                     if button == BTN_LEFT && self.island.release_notes() {
@@ -3400,13 +3417,17 @@ impl App {
         self.island.open_quick_menu(now);
     }
 
+    fn save_effects(&self) {
+        let _ = self.controls.send(crate::control::Request::SaveEffects(self.island.config.effects));
+    }
+
     fn activate_quick_action(&mut self, action: crate::quick::Action, now: Time) {
         use crate::control::Request;
         use crate::quick::{Action, View};
         // shortcuts to other sheets and the session leave the menu; its own
-        // controls (Do Not Disturb, the layout, the output page) keep it open
+        // controls (Do Not Disturb, the output page) keep it open
         if matches!(action, Action::Wifi | Action::Bluetooth | Action::Timer | Action::Launcher
-            | Action::Notifications | Action::Lock | Action::Sleep | Action::Close)
+            | Action::Notifications | Action::Close)
         {
             self.island.close_quick_menu(now);
         }
@@ -3426,11 +3447,6 @@ impl App {
                 // 3-2-1 needs the pill, so the menu goes first
                 self.island.close_quick_menu(now);
                 let _ = self.island.toggle_recording(now);
-            }
-            Action::Screenshot => {
-                // the menu folds out of the picture before the capture
-                self.island.close_quick_menu(now);
-                crate::recorder::screenshot(std::time::Duration::from_millis(550));
             }
             Action::MediaClear => self.clear_player(now),
             Action::MediaPrevious | Action::MediaPlayPause | Action::MediaNext => {
@@ -3461,7 +3477,14 @@ impl App {
                 self.island.toggle_mic(now);
                 let _ = self.controls.send(Request::MicMute);
             }
-            Action::Back => self.island.quick_show(View::Main, now),
+            Action::Toggle(effect) => {
+                self.island.config.effects.toggle(effect);
+                self.save_effects();
+            }
+            Action::Back => {
+                let view = if self.island.settings_open() { View::Sections } else { View::Main };
+                self.island.quick_show(view, now);
+            }
             Action::Sink(index) => {
                 if let Some(sink) = self.island.controls.sinks.get(index).cloned() {
                     self.island.controls.default_sink = sink.name.clone();
@@ -3469,23 +3492,11 @@ impl App {
                 }
                 self.island.quick_show(View::Main, now);
             }
-            Action::Layout => { let _ = self.controls.send(Request::NextLayout); }
-            Action::Lock => self.switch_off_then(Request::Lock, now),
-            Action::Sleep => self.switch_off_then(Request::Suspend, now),
-            Action::Logout => {
-                if self.island.arm_logout(now) {
-                    self.island.close_quick_menu(now);
-                    let _ = self.controls.send(Request::Logout);
-                }
-            }
             Action::Section(section) => {
                 use crate::quick::Section;
                 match section {
                     Section::Control => self.island.quick_show(View::Main, now),
-                    Section::Sound => {
-                        self.island.quick_show(View::Sound, now);
-                        let _ = self.controls.send(Request::Refresh);
-                    }
+                    Section::Settings => self.island.quick_show(View::Settings, now),
                     _ => {
                         // another sheet takes the island's place
                         self.island.close_quick_menu(now);
@@ -3496,10 +3507,6 @@ impl App {
                             Section::Downloads => { self.island.open_shelf(crate::shelf::Tab::Downloads, now); }
                             Section::Notifications => { self.island.open_notification_center(now); }
                             Section::Timer => { let _ = self.island.timer_command("menu", now); }
-                            Section::Wifi => self.island.open_connections(crate::network::Kind::Wifi, self.network_tx.clone(), now),
-                            Section::Bluetooth => {
-                                self.island.open_connections(crate::network::Kind::Bluetooth, self.network_tx.clone(), now)
-                            }
                             Section::Search => { self.island.toggle_launcher(now); }
                             Section::Files => self.island.open_launcher_with("file:", now),
                             _ => self.island.open_launcher_with("clip:", now),
@@ -3545,6 +3552,7 @@ impl App {
         use crate::control::Request;
         use crate::quick::Slider;
         let request = match slider {
+            Slider::Effect(_) => return,
             Slider::Volume => Request::Volume(value),
             Slider::Brightness => Request::Brightness(value),
             Slider::Mic => Request::Mic(value),

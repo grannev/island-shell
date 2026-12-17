@@ -16,6 +16,7 @@ mod curtain;
 mod dbus;
 mod drop;
 mod edge;
+mod effects;
 mod editor;
 mod editor_output;
 mod eq;

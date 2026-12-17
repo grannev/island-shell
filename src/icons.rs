@@ -134,7 +134,7 @@ fn plane(cr: &Context, t: f64, alpha: f64) {
 }
 
 /// System: the gear turns a sixth of a turn into place.
-fn gear(cr: &Context, t: f64, hub: (f64, f64, f64), alpha: f64) {
+pub(crate) fn gear(cr: &Context, t: f64, hub: (f64, f64, f64), alpha: f64) {
     let turn = (1.0 - min_jerk((t / 0.6).clamp(0.0, 1.0))) * PI / 3.0;
     cr.save().unwrap();
     cr.rotate(turn);
@@ -152,6 +152,9 @@ fn gear(cr: &Context, t: f64, hub: (f64, f64, f64), alpha: f64) {
     // the hub, in the tile's own colour
     cr.new_path();
     cr.arc(0.0, 0.0, 4.0, 0.0, 2.0 * PI);
+    if alpha == 0.0 {
+        cr.set_operator(cairo::Operator::Clear);
+    }
     cr.set_source_rgba(hub.0, hub.1, hub.2, alpha);
     let _ = cr.fill();
     cr.restore().unwrap();

@@ -5,6 +5,7 @@
 //! sections page is Vorssaint's gallery of the island's destinations.
 use cairo::Context;
 
+use crate::effects::{self, Effect, Effects};
 use crate::control::{App, Sink, SinkKind};
 use crate::island::{Font, Renderer};
 use crate::menu_style;
@@ -31,7 +32,7 @@ const ART: f64 = CARD_H - 24.0;
 const MEDIA_BUTTON: f64 = 36.0;
 /// the shortcut rail: round wells over a one-line label
 const RAIL_Y: f64 = CARD_Y + CARD_H + ROW_GAP;
-const PER_ROW: usize = 5;
+const PER_ROW: usize = 6;
 const SHORTCUT_GAP: f64 = 4.0;
 const SHORTCUT_W: f64 = (INNER - (PER_ROW - 1) as f64 * SHORTCUT_GAP) / PER_ROW as f64;
 const SHORTCUT_H: f64 = 74.0;
@@ -54,7 +55,7 @@ const ROW_SLIDER_W: f64 = INNER - 52.0 - 14.0;
 const ROW_SLIDER_DY: f64 = 32.0;
 const ROW_SLIDER_H: f64 = 14.0;
 /// the sections gallery: rows of square-ish tiles, as Vorssaint's
-const SECTION_COLS: usize = 5;
+const SECTION_COLS: usize = 4;
 const GALLERY_GAP: f64 = 8.0;
 const SECTION_W: f64 = (INNER - (SECTION_COLS - 1) as f64 * GALLERY_GAP) / SECTION_COLS as f64;
 const SECTION_H: f64 = 86.0;
@@ -63,6 +64,7 @@ const SECTION_R: f64 = 16.0;
 /// What the tiles' second lines report.
 #[derive(Clone, Copy, Default)]
 pub struct Status {
+    pub effects: Effects,
     pub unread: usize,
     /// Do Not Disturb, eased 0..1
     pub dnd: f64,
@@ -120,43 +122,40 @@ pub enum View {
     Sound,
     /// the gallery of destinations
     Sections,
+    Settings,
 }
 
 /// A destination in the sections gallery.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Section {
     Control,
-    Sound,
     Calendar,
     Notifications,
     Timer,
-    Wifi,
-    Bluetooth,
     Search,
     Files,
     Clipboard,
     Notes,
     Shelf,
     Downloads,
+    Settings,
 }
 
 /// The gallery, in reading (and keyboard) order.
-pub const SECTIONS: [Section; 13] = [
-    Section::Control, Section::Sound, Section::Calendar, Section::Notifications, Section::Timer,
-    Section::Wifi, Section::Bluetooth, Section::Search, Section::Files, Section::Clipboard,
-    Section::Notes, Section::Shelf, Section::Downloads,
+pub const SECTIONS: [Section; 11] = [
+    Section::Control, Section::Calendar, Section::Notifications, Section::Timer,
+    Section::Search, Section::Files, Section::Clipboard,
+    Section::Notes, Section::Shelf, Section::Downloads, Section::Settings,
 ];
 
 impl Section {
     pub fn title(self) -> &'static str {
         match self {
+            Section::Settings => "Настройки",
             Section::Control => "Управление",
-            Section::Sound => "Звук",
             Section::Calendar => "Календарь",
             Section::Notifications => "Уведомления",
             Section::Timer => "Таймер",
-            Section::Wifi => "Wi-Fi",
-            Section::Bluetooth => "Bluetooth",
             Section::Search => "Поиск",
             Section::Files => "Файлы",
             Section::Clipboard => "Буфер",
@@ -182,6 +181,7 @@ impl Section {
 /// The sliders the menu can hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Slider {
+    Effect(Effect),
     Brightness,
     Volume,
     /// an application on the sound page (index into `Controls::apps`)
@@ -222,8 +222,6 @@ pub struct Frame<'a> {
     pub art: &'a crate::art::Art,
     /// how lit each control is (hover / keyboard selection)
     pub hover: &'a dyn Fn(Action) -> f64,
-    /// the logout button is waiting for its confirming second press
-    pub logout_armed: bool,
     /// the frame's time and when the menu opened (rows arrive in a wave)
     pub now: f64,
     pub opened: f64,
@@ -237,7 +235,9 @@ impl Frame<'_> {
     /// A row of the main page arriving: its opacity and how far below its
     /// place it still is.
     fn arrival(&self, row: usize, alpha: f64) -> (f64, f64) {
-        let k = crate::island::smoothstep((self.now - self.opened - 0.035 * row as f64) / 0.3);
+        let amount = self.status.effects.strength(Effect::Morph);
+        if amount == 0.0 { return (alpha, 0.0); }
+        let k = crate::island::smoothstep(((self.now - self.opened) / amount - 0.035 * row as f64) / 0.3);
         (alpha * k, 10.0 * (1.0 - k))
     }
 
@@ -249,6 +249,7 @@ impl Frame<'_> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
+    Toggle(Effect),
     Wifi,
     Bluetooth,
     Timer,
@@ -257,18 +258,12 @@ pub enum Action {
     Dnd,
     Outputs,
     MicMute,
-    Layout,
-    /// a screenshot of the whole screen (once the menu has folded)
-    Screenshot,
     /// start / stop a screen recording
     Record,
     /// night mode on the display module
     Night,
     /// the companion on the closed line, on or off
     Mascot,
-    Lock,
-    Sleep,
-    Logout,
     Sink(usize),
     /// "Now playing": previous, play / pause, next
     MediaPrevious,
@@ -291,22 +286,20 @@ pub enum Hit {
 }
 
 /// The shortcut rail, in reading (and keyboard) order.
-const SHORTCUTS: [Action; 14] = [
-    Action::Wifi, Action::Bluetooth, Action::Timer, Action::Notifications, Action::Dnd, Action::Night, Action::Mascot,
-    Action::Launcher, Action::Screenshot, Action::Record, Action::Layout, Action::Lock, Action::Sleep, Action::Logout,
+pub const SHORTCUTS: [Action; 6] = [
+    Action::Wifi, Action::Bluetooth, Action::Dnd, Action::Night, Action::Mascot, Action::Record,
 ];
-/// Keyboard order of the main page (the transport buttons come first
-/// while something plays, see the island's `quick_keys`).
-pub const ACTIONS: [Action; 15] = [
-    Action::Outputs, Action::Wifi, Action::Bluetooth, Action::Timer, Action::Notifications, Action::Dnd, Action::Night,
-    Action::Mascot, Action::Launcher, Action::Screenshot, Action::Record, Action::Layout, Action::Lock, Action::Sleep, Action::Logout,
-];
+
+const EFFECT_H: f64 = 60.0;
+const EFFECT_X: f64 = RAIL + 16.0;
+const EFFECT_W: f64 = INNER - 100.0;
 
 pub fn height(view: View, controls: &Controls) -> f64 {
     match view {
         View::Main => HEIGHT,
         View::Sound => sound_page(controls).height,
         View::Sections => sections_height(),
+        View::Settings => PAGE_TOP + EFFECT_H * effects::ALL.len() as f64 + BOTTOM,
     }
 }
 
@@ -417,6 +410,7 @@ pub fn slider_fraction(slider: Slider, controls: &Controls, x: f64) -> f64 {
             let (sx, _, sw, _) = level(slider, controls.media.is_some()).slider;
             (sx, sw)
         }
+        Slider::Effect(_) => (EFFECT_X, EFFECT_W),
         Slider::App(_) | Slider::Mic => (ROW_SLIDER_X, ROW_SLIDER_W),
     };
     ((x - sx) / sw).clamp(0.0, 1.0)
@@ -431,6 +425,21 @@ pub fn hit(view: View, controls: &Controls, x: f64, y: f64) -> Option<Hit> {
         return SECTIONS.iter().enumerate()
             .find(|(i, _)| inside(x, y, section_tile(*i)))
             .map(|(_, section)| Hit::Action(Action::Section(*section)));
+    }
+    if view == View::Settings {
+        if inside(x, y, back_button()) {
+            return Some(Hit::Action(Action::Back));
+        }
+        if y < PAGE_TOP || !(RAIL..WIDTH - RAIL).contains(&x) {
+            return None;
+        }
+        let row = ((y - PAGE_TOP) / EFFECT_H).floor() as usize;
+        let effect = *effects::ALL.get(row)?;
+        if x > EFFECT_X + EFFECT_W + 10.0 || y - PAGE_TOP - row as f64 * EFFECT_H < 27.0 {
+            return Some(Hit::Action(Action::Toggle(effect)));
+        }
+        let slider = Slider::Effect(effect);
+        return Some(Hit::Slider(slider, slider_fraction(slider, controls, x)));
     }
     if view == View::Sound {
         if inside(x, y, back_button()) {
@@ -861,12 +870,17 @@ pub fn draw(cr: &Context, renderer: &Renderer, x: f64, y: f64, alpha: f64, view:
             header(cr, renderer, x, y, "Управление", 0.0, close_hover, alpha);
             draw_main(cr, renderer, x, y, alpha, frame);
         }
-        View::Sound => {
+        View::Sound | View::Settings => {
             let back = (frame.hover)(Action::Back).clamp(0.0, 1.0);
             let (bx, by, _, bh) = back_button();
             menu_style::chevron(cr, x + bx + 12.0, y + by + bh / 2.0, 6.5, std::f64::consts::PI, alpha * (0.7 + 0.3 * back));
-            header(cr, renderer, x, y, "Звук", 18.0, close_hover, alpha);
-            draw_sound(cr, renderer, x, y, alpha, frame);
+            if view == View::Settings {
+                header(cr, renderer, x, y, "Настройки", 18.0, close_hover, alpha);
+                draw_settings(cr, renderer, x, y, alpha, frame);
+            } else {
+                header(cr, renderer, x, y, "Звук", 18.0, close_hover, alpha);
+                draw_sound(cr, renderer, x, y, alpha, frame);
+            }
         }
         View::Sections => {
             header(cr, renderer, x, y, "Разделы", 0.0, close_hover, alpha);
@@ -925,13 +939,17 @@ fn draw_section(cr: &Context, renderer: &Renderer, rect: Rect, section: Section,
 fn section_symbol(cr: &Context, section: Section, cx: f64, cy: f64) {
     let white = (1.0, 1.0, 1.0, 1.0);
     match section {
+        Section::Settings => {
+            cr.save().unwrap();
+            cr.translate(cx, cy);
+            cr.set_source_rgb(1.0, 1.0, 1.0);
+            crate::icons::gear(cr, 1.0, (0.0, 0.0, 0.0), 0.0);
+            cr.restore().unwrap();
+        }
         Section::Control => glyph(cr, "sliders", cx, cy, 1.0, white),
-        Section::Sound => menu_style::transformed(cr, cx, cy, 1.35, 0.0, || glyph(cr, "speaker", cx + 1.5, cy, 1.0, white)),
         Section::Calendar => glyph(cr, "calendar", cx, cy, 1.0, white),
         Section::Notifications => icon(cr, Action::Notifications, cx, cy, 1.0, 0.8),
         Section::Timer => icon(cr, Action::Timer, cx, cy, 1.0, 0.8),
-        Section::Wifi => icon(cr, Action::Wifi, cx, cy, 1.0, 0.8),
-        Section::Bluetooth => icon(cr, Action::Bluetooth, cx, cy, 1.0, 0.75),
         Section::Search => icon(cr, Action::Launcher, cx, cy, 1.0, 0.8),
         Section::Files => glyph(cr, "folder", cx, cy, 1.0, white),
         Section::Clipboard => glyph(cr, "clipboard", cx, cy, 1.0, white),
@@ -947,10 +965,29 @@ fn section_symbol(cr: &Context, section: Section, cx: f64, cy: f64) {
     }
 }
 
+fn draw_settings(cr: &Context, renderer: &Renderer, x: f64, y: f64, alpha: f64, frame: &Frame) {
+    let settings = frame.status.effects;
+    for (i, effect) in effects::ALL.into_iter().enumerate() {
+        let top = y + PAGE_TOP + i as f64 * EFFECT_H;
+        let lit = (frame.hover)(Action::Toggle(effect)).clamp(0.0, 1.0);
+        let on = settings.strength(effect) > 0.0;
+        card(cr, (x + RAIL, top, INNER, EFFECT_H - 4.0), CARD_R, alpha * (1.0 + lit));
+        menu_style::text(cr, renderer, effect.label(), x + EFFECT_X, top + 8.0, EFFECT_W - 65.0,
+            Font::Label, (1.0, 1.0, 1.0), alpha);
+        let value = if on { settings.percent(effect) } else { 0 };
+        let opacity = alpha * if on { 1.0 } else { 0.38 };
+        crate::motion::text(cr, renderer, &frame.key(effect.label()), &format!("{value} %"),
+            x + EFFECT_X + EFFECT_W - 64.0, top + 8.0, 64.0, 1.0, Font::Label, menu_style::TEAL, opacity);
+        row_slider(cr, x + EFFECT_X, top + 32.0, EFFECT_W, value as f64 / 100.0,
+            opacity, (frame.grow)(Slider::Effect(effect)), menu_style::BLUE);
+        menu_style::toggle(cr, x + WIDTH - RAIL - 16.0 - 46.0, top + 14.0, on as u8 as f64, lit, alpha);
+    }
+}
+
 fn draw_main(cr: &Context, renderer: &Renderer, x: f64, y: f64, alpha: f64, frame: &Frame) {
     let controls = frame.controls;
     let media = controls.media.is_some();
-    // the cards, then the rail's two rows arrive in a wave
+    // the cards, then the shortcut rail arrive in a wave
     let (card_alpha, rise) = frame.arrival(0, alpha);
     if let Some(m) = &controls.media {
         draw_media(cr, renderer, x, y + rise, card_alpha, frame, m);
@@ -1040,7 +1077,6 @@ fn thin_slider(cr: &Context, x: f64, y: f64, w: f64, h: f64, value: f64, symbol:
 #[allow(clippy::too_many_arguments)]
 fn draw_shortcut(cr: &Context, renderer: &Renderer, rect: Rect, action: Action, i: usize, alpha: f64, frame: &Frame) {
     let status = frame.status;
-    let controls = frame.controls;
     let (tx, ty, tw, th) = rect;
     let lit = (frame.hover)(action).clamp(0.0, 1.0);
     let missing = action == Action::Record && status.recording.is_none();
@@ -1048,16 +1084,12 @@ fn draw_shortcut(cr: &Context, renderer: &Renderer, rect: Rect, action: Action, 
     let dnd = status.dnd.clamp(0.0, 1.0);
     let night = status.night.clamp(0.0, 1.0);
     let recording = status.recording == Some(true);
-    let armed = action == Action::Logout && frame.logout_armed;
     // how "on" the tile is, and its colour then
     let (on, accent) = match action {
-        Action::Timer => (if status.timer.is_some() { 1.0 } else { 0.0 }, menu_style::ORANGE),
-        Action::Notifications => (if status.unread > 0 { 1.0 } else { 0.0 }, menu_style::RED),
         Action::Dnd => (dnd, menu_style::PURPLE),
         Action::Night => (night, menu_style::ORANGE),
         Action::Mascot => (status.mascot.clamp(0.0, 1.0), crate::mascot::COLOUR),
         Action::Record => (if recording { 1.0 } else { 0.0 }, menu_style::RED),
-        Action::Logout => (if armed { 1.0 } else { 0.0 }, menu_style::RED),
         Action::Wifi | Action::Bluetooth => (1.0, menu_style::BLUE),
         _ => (0.0, menu_style::BLUE),
     };
@@ -1072,16 +1104,11 @@ fn draw_shortcut(cr: &Context, renderer: &Renderer, rect: Rect, action: Action, 
         }
         let (wx, wy) = (cx, ty + 4.0 + WELL_R);
         let since = (frame.bounced)(action);
-        let (scale, angle) = match action {
-            // asking to confirm, the symbol shakes its head
-            Action::Logout => (1.0, menu_style::wiggle_angle(since)),
-            _ => (menu_style::bounce_scale(since), 0.0),
-        };
-        menu_style::transformed(cr, wx, wy, scale, angle, || {
+        menu_style::transformed(cr, wx, wy, menu_style::bounce_scale(since), 0.0, || {
             menu_style::disc(cr, wx, wy, WELL_R, (1.0, 1.0, 1.0, 0.075 * (1.0 - on) * alpha));
             menu_style::disc(cr, wx, wy, WELL_R, (accent.0, accent.1, accent.2, on * alpha));
             match action {
-                Action::Wifi | Action::Bluetooth | Action::Timer | Action::Launcher | Action::Notifications | Action::Dnd => {
+                Action::Wifi | Action::Bluetooth | Action::Dnd => {
                     icon(cr, action, wx, wy, alpha, 0.68);
                 }
                 Action::Night => glyph(cr, "sunset", wx, wy, 1.0, (1.0, 1.0, 1.0, alpha)),
@@ -1090,39 +1117,19 @@ fn draw_shortcut(cr: &Context, renderer: &Renderer, rect: Rect, action: Action, 
                     crate::mascot::symbol(cr, wx, wy + 0.5, 0.82);
                 }
                 Action::Record => glyph(cr, "record", wx, wy, 1.0, (1.0, 1.0, 1.0, alpha)),
-                Action::Screenshot => glyph(cr, "screenshot", wx, wy, 1.0, (1.0, 1.0, 1.0, alpha)),
-                Action::Layout => glyph(cr, "keyboard", wx, wy, 1.0, (1.0, 1.0, 1.0, alpha)),
-                Action::Lock => glyph(cr, "lock", wx, wy, 1.0, (1.0, 1.0, 1.0, alpha)),
-                Action::Sleep => glyph(cr, "sleep", wx, wy, 1.0, (1.0, 1.0, 1.0, alpha)),
-                _ => glyph(cr, "logout", wx, wy, 1.0, (1.0, 1.0, 1.0, alpha)),
+                _ => unreachable!("not a shortcut"),
             }
         });
         let label = match action {
             Action::Wifi => "Wi-Fi".to_string(),
             Action::Bluetooth => "Bluetooth".to_string(),
-            Action::Timer => match status.timer {
-                Some((left, true)) => clock(left),
-                Some((left, false)) => format!("‖ {}", clock(left)),
-                None => "Таймер".to_string(),
-            },
-            Action::Notifications => match status.unread {
-                0 => "Уведомления".to_string(),
-                n => format!("{} новых", n.min(99)),
-            },
             Action::Dnd => "Тишина".to_string(),
             Action::Night => "Ночь".to_string(),
             Action::Mascot => "Друг".to_string(),
-            Action::Launcher => "Поиск".to_string(),
             Action::Record => if recording { "Стоп".to_string() } else { "Запись".to_string() },
-            Action::Screenshot => "Скриншот".to_string(),
-            Action::Layout => controls.layout.as_deref().map(crate::control::layout_label).unwrap_or_else(|| "Раскладка".into()),
-            Action::Lock => "Блокировка".to_string(),
-            Action::Sleep => "Сон".to_string(),
-            _ => if armed { "Точно?".to_string() } else { "Выйти".to_string() },
+            _ => unreachable!("not a shortcut"),
         };
         let colour = match action {
-            Action::Timer if status.timer.is_some() => menu_style::ORANGE,
-            Action::Logout if armed => menu_style::RED,
             Action::Record if recording => menu_style::RED,
             _ => (1.0, 1.0, 1.0),
         };
@@ -1359,6 +1366,20 @@ mod tests {
             mic: Some(0.7),
             ..Controls::default()
         }
+    }
+
+    #[test]
+    fn each_setting_has_a_switch_and_a_full_range_slider() {
+        let c = controls();
+        for (i, effect) in effects::ALL.into_iter().enumerate() {
+            let y = PAGE_TOP + i as f64 * EFFECT_H;
+            assert_eq!(hit(View::Settings, &c, WIDTH - RAIL - 39.0, y + 28.0), Some(Hit::Action(Action::Toggle(effect))));
+            for fraction in [0.0, 0.5, 1.0] {
+                assert_eq!(hit(View::Settings, &c, EFFECT_X + fraction * EFFECT_W, y + 39.0),
+                    Some(Hit::Slider(Slider::Effect(effect), fraction)));
+            }
+        }
+        assert_eq!(hit(View::Settings, &c, RAIL + 5.0, HEADER_TOP + 10.0), Some(Hit::Action(Action::Back)));
     }
 
     #[test]

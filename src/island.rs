@@ -7,6 +7,7 @@ use std::collections::HashMap;
 
 use cairo::Context;
 
+use crate::effects::{Effect, Effects};
 use crate::anim::{Feel, Morph, Quintic, Spring, Time, inv_min_jerk, min_jerk};
 use crate::activity;
 use crate::icons;
@@ -384,8 +385,6 @@ fn slider_of(kind: activity::SliderKind) -> quick::Slider {
 
 /// how quickly a Control Center slider follows its value
 const SLIDER_SPRING: f64 = 0.16;
-/// the window for the logout button's confirming second press
-const LOGOUT_CONFIRM: f64 = 3.0;
 /// How long a companion's reaction waits for a pill to leave the line.
 const MASCOT_PATIENCE: f64 = 8.0;
 const MASCOT_BEAT: f64 = 0.12;
@@ -467,6 +466,7 @@ impl Compact {
 /// Tunables (config file / `island-shell set`).
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub effects: Effects,
     /// Corner smoothing 0..1 (0 = circular arcs, 0.6 ≈ Apple's continuous
     /// curvature). Limited by the room on the shorter edge of each corner.
     pub smoothing: f64,
@@ -528,6 +528,7 @@ pub const CLOCK_FORMAT: &str = "%a %b %-d  %-I:%M %p";
 impl Default for Config {
     fn default() -> Self {
         Config {
+            effects: Effects::default(),
             smoothing: 0.6,
             liquid: 1.0,
             hover: true,
@@ -554,8 +555,8 @@ impl Default for Config {
 }
 
 impl Config {
-    pub const KEYS: [&'static str; 21] = [
-        "smoothing", "liquid", "hover", "output", "clock", "accent",
+    pub const KEYS: [&'static str; 22] = [
+        "effects", "smoothing", "liquid", "hover", "output", "clock", "accent",
         "notice_hold", "toast_hold", "silent_after", "dodge", "night_temp", "weather", "compact", "timer_sound",
         "screen_corners", "edge_light", "ambilight", "bar", "voice", "voice_device", "voice_idle_unload",
     ];
@@ -570,6 +571,7 @@ impl Config {
             }
         };
         match key {
+            "effects" => self.effects = Effects::parse(value)?,
             "smoothing" => self.smoothing = number()?.clamp(0.0, 1.0),
             "liquid" => self.liquid = number()?.clamp(0.0, 4.0),
             "hover" => self.hover = number()? != 0.0,
@@ -626,11 +628,11 @@ impl Config {
         let hex = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         format!(
             "smoothing={} liquid={} hover={} output={} clock={:?} accent=#{:02X}{:02X}{:02X} \
-             notice_hold={} toast_hold={} silent_after={} dodge={} night_temp={} weather={:?} compact={} timer_sound={} screen_corners={} edge_light={} ambilight={} bar={} voice={} voice_device={} voice_idle_unload={}",
+             notice_hold={} toast_hold={} silent_after={} dodge={} night_temp={} weather={:?} compact={} timer_sound={} screen_corners={} edge_light={} ambilight={} bar={} voice={} voice_device={} voice_idle_unload={} effects={}",
             self.smoothing, self.liquid, self.hover as u8, self.output, self.clock,
             hex(r), hex(g), hex(b), self.notice_hold, self.toast_hold, self.silent_after, self.dodge, self.night_temp, self.weather,
             self.compact.describe(), self.timer_sound as u8, self.screen_corners, self.edge_light as u8, self.ambilight as u8, self.bar as u8,
-            self.voice as u8, self.voice_device, self.voice_idle_unload,
+            self.voice as u8, self.voice_device, self.voice_idle_unload, self.effects.describe(),
         )
     }
 
@@ -1069,7 +1071,6 @@ pub struct Island {
     slider_shown: HashMap<quick::Slider, Spring>,
     /// the slider held by the pointer
     quick_drag: Option<quick::Slider>,
-    logout_armed_at: Option<Time>,
     /// when the Control Center opened (its rows arrive in a wave), when
     /// each control was last pressed and when its symbol last bounced
     quick_opened_at: Time,
@@ -1394,7 +1395,6 @@ impl Island {
             controls: quick::Controls::default(),
             slider_shown: HashMap::new(),
             quick_drag: None,
-            logout_armed_at: None,
             quick_opened_at: f64::NEG_INFINITY,
             quick_pressed: HashMap::new(),
             quick_bounced: HashMap::new(),
@@ -1502,7 +1502,7 @@ impl Island {
             || self.timer_menu_open() && self.timer_page.is_animating(now)
             || self.quick_hover_springs.values().any(|s| s.is_moving(now))
             || self.quick_open && self.slider_shown.values().any(|s| s.is_moving(now))
-            || self.quick_open && (now - self.quick_opened_at < 0.6
+            || self.quick_open && (now - self.quick_opened_at < 0.6 * self.config.effects.strength(Effect::Morph)
                 || self.quick_pressed.values().chain(self.quick_bounced.values()).any(|t| now - t < 1.0)
                 || self.slider_grow.values().any(|s| s.is_moving(now)))
             || self.quick_view_from.is_some_and(|(_, since)| now - since < SHEET_SWAP)
@@ -1535,7 +1535,7 @@ impl Island {
             || self.clock_chip.is_moving(now)
             || self.floats.is_moving(now)
             || self.tug.is_none() && (self.tug_x.is_moving(now) || self.tug_y.is_moving(now))
-            || self.edge.is_animating(now)
+            || self.config.effects.strength(Effect::Light) > 0.0 && self.edge.is_animating(now)
             || self.curtain.is_animating(now)
             || self.membrane.is_animating(now)
             || self.unread_halo.is_moving(now)
@@ -1632,14 +1632,14 @@ impl Island {
         // back under a fullscreen window after a pill, over a playing video
         if self.is_hidden() && self.hidden.user && self.hide.target() < 0.5 && self.config.edge_light {
             let cx = self.island_cx(now);
-            self.membrane.ripple(cx, 0.8, now + 0.12);
+            self.membrane.ripple(cx, 0.8 * self.config.effects.strength(Effect::Ripple), now + 0.12);
         }
         self.hide.set(if self.is_hidden() { 1.0 } else { 0.0 }, now);
         self.dodge.set(if self.dodged { 1.0 } else { 0.0 }, now);
         // The compact island always breathes on ordinary hover, including
         // while music and an editor chip are present. Their own hit targets
         // still unfold their panels instead of adding extra padding.
-        let hover = self.config.hover && self.hovered && !self.hidden.any()
+        let hover = self.config.hover && self.config.effects.strength(Effect::Hover) > 0.0 && self.hovered && !self.hidden.any()
             && !self.pill_open() && self.launcher.is_none()
             && !self.want_player() && !self.want_editor_panel(now);
         self.hover_pad.set(if hover { 1.0 } else { 0.0 }, now);
@@ -1757,7 +1757,7 @@ impl Island {
         self.reveal.set(if self.want_reveal(now) { 1.0 } else { 0.0 }, now);
         let pill = self.pill_open() && !self.want_player();
         // closing, the fold may be waiting for the floating buttons
-        self.pill.set(if pill { 1.0 } else { 0.0 }, if pill { now } else { now.max(self.fold_at) });
+        self.pill.set_scaled(if pill { 1.0 } else { 0.0 }, if pill { now } else { now.max(self.fold_at) }, self.config.effects.strength(Effect::Morph));
         self.panel.set(if self.launcher.is_some() { 1.0 } else { 0.0 }, now);
         let result = matches!(self.auth, Some(Auth::Ok(_) | Auth::Fail(_)));
         self.ring.set(if result { 1.0 } else { 0.0 }, now);
@@ -1824,10 +1824,6 @@ impl Island {
             || self.center_retiring_at.is_some() && self.pill.state(now).x <= 0.0
         {
             self.center_retiring_at = None;
-            changed = true;
-        }
-        if self.logout_armed_at.is_some_and(|since| now - since >= LOGOUT_CONFIRM) {
-            self.logout_armed_at = None;
             changed = true;
         }
         if self.quick_view_from.is_some_and(|(_, since)| now - since >= SHEET_SWAP) {
@@ -1963,7 +1959,6 @@ impl Island {
             consider(self.output_until.max(now + 0.01));
         }
         if self.nvim.as_ref().is_some_and(|e| e.cmdline.is_some()) { consider(self.command_seen + 0.81); }
-        if let Some(since) = self.logout_armed_at { consider(since + LOGOUT_CONFIRM); }
         match self.auth {
             Some(Auth::Ok(since)) => consider(since + AUTH_OK_HOLD),
             Some(Auth::Fail(since)) => consider(since + AUTH_FAIL_HOLD),
@@ -2482,7 +2477,7 @@ impl Island {
         // the island swells out of the edge as a drop falls into water: a
         // ripple runs from it as the pill opens
         if fresh && self.config.edge_light {
-            self.membrane.ripple(self.island_cx(now), SPLASH_NOTICE, now + PILL_LIGHT_DELAY * 0.5);
+            self.membrane.ripple(self.island_cx(now), SPLASH_NOTICE * self.config.effects.strength(Effect::Ripple), now + PILL_LIGHT_DELAY * 0.5);
         }
         self.notice_progress = Spring::new(note.progress.unwrap_or(0.0), 0.35, 1.0);
         // its colour runs out of the island along the edge; a critical
@@ -3659,7 +3654,7 @@ impl Island {
         let moving = self.is_animating(now);
         let hide = self.hide.state(now);
         let dodge = self.dodge.state(now);
-        let hover_pad = self.hover_pad.value(now);
+        let hover_pad = self.hover_pad.value(now) * self.config.effects.strength(Effect::Hover);
         let reveal = self.reveal.state(now).x * self.music_chip.state(now).x;
         let q = self.pill.state(now).x;
         // the pill, the player, the editor's panel and the launcher are the
@@ -3884,8 +3879,8 @@ impl Island {
                 self.pill_h.set_at(h_target, now);
             }
         } else {
-            self.pill_w.set(w_target, now);
-            self.pill_h.set(h_target, now);
+            self.pill_w.set_scaled(w_target, now, self.config.effects.strength(Effect::Morph));
+            self.pill_h.set_scaled(h_target, now, self.config.effects.strength(Effect::Morph));
         }
         let pill_w = self.pill_w.state(now).x;
         let pill_h = self.pill_h.state(now).x;
@@ -3934,7 +3929,7 @@ impl Island {
         let going = self.collapsed() && self.is_hidden();
         self.rim_shown.set(if line_only && !going { 1.0 } else { 0.0 }, now);
         let shown = self.rim_shown.value(now).clamp(0.0, 1.0);
-        let halo: Vec<_> = self.halo(now).into_iter().map(|(c, k)| (c, k * shown)).filter(|h| h.1 > 0.004).collect();
+        let halo: Vec<_> = self.halo(now).into_iter().map(|(c, k)| (c, k * shown * self.config.effects.strength(Effect::Light))).filter(|h| h.1 > 0.004).collect();
         if !halo.is_empty() && (line_only || self.rim_cache.is_some()) {
             let (shear, gx0, gx1, gtop, gfillet) = if tugged {
                 let mid = (edge + y1) / 2.0;
@@ -4327,7 +4322,6 @@ impl Island {
                     icon: &icon,
                     art: &self.art,
                     hover: &hover,
-                    logout_armed: self.logout_armed_at.is_some(),
                     now,
                     opened: self.quick_opened_at,
                     pressed: &pressed,
@@ -4482,7 +4476,6 @@ impl Island {
                 icon: &no_icon,
                 art: &self.art,
                 hover: &hover,
-                logout_armed: false,
                 now,
                 opened: self.quick_opened_at,
                 pressed: &never,
@@ -4809,6 +4802,7 @@ impl Island {
 
     fn quick_status(&self, now: Time) -> quick::Status {
         quick::Status {
+            effects: self.config.effects,
             unread: self.center.unread(),
             dnd: self.dnd_glow.value(now),
             timer: self.timer.as_ref().map(|t| (t.reading(now), t.running)),
@@ -5195,7 +5189,6 @@ impl Island {
         self.quick_view = quick::View::Main;
         self.quick_view_from = None;
         self.quick_drag = None;
-        self.logout_armed_at = None;
         self.quick_opened_at = now;
         self.quick_pressed.clear();
         self.quick_bounced.clear();
@@ -5265,26 +5258,21 @@ impl Island {
         Some((slider, value))
     }
 
-    pub fn quick_release(&mut self, now: Time) -> bool {
-        let Some(slider) = self.quick_drag.take() else { return false };
+    pub fn quick_release(&mut self, now: Time) -> Option<quick::Slider> {
+        let slider = self.quick_drag.take()?;
         if let Some(spring) = self.slider_grow.get_mut(&slider) { spring.set(0.0, now); }
-        true
+        Some(slider)
     }
 
     /// A control was pressed: it dips; toggles bounce their symbol.
     fn tap(&mut self, action: quick::Action, now: Time) {
         self.quick_pressed.insert(action, now);
-        if matches!(action, quick::Action::Layout) {
-            self.quick_bounced.insert(action, now);
-        }
     }
 
-    /// The keyboard layout changed (from the menu or anywhere else).
+    /// The keyboard layout changed.
     pub fn set_layout(&mut self, layout: String, now: Time) {
         if self.controls.layout.as_deref() == Some(layout.as_str()) { return; }
-        let known = self.controls.layout.is_some();
         self.controls.layout = Some(layout);
-        if known { self.quick_bounced.insert(quick::Action::Layout, now); }
         self.sync(now);
     }
 
@@ -5307,6 +5295,10 @@ impl Island {
                 }
             }
             quick::Slider::Mic => self.controls.mic = Some(value),
+            quick::Slider::Effect(effect) => {
+                self.config.effects.set(effect, (value * 100.0).round() as i16);
+                return;
+            }
         }
         self.show_level(slider, value, now);
     }
@@ -5375,27 +5367,18 @@ impl Island {
         self.quick_open && self.quick_view == quick::View::Sound
     }
 
+    pub fn settings_open(&self) -> bool {
+        self.quick_open && self.quick_view == quick::View::Settings
+    }
+
     /// Switch the Control Center's page with a short crossfade.
     pub fn quick_show(&mut self, view: quick::View, now: Time) {
         if self.quick_view == view { return; }
-        self.quick_view_from = Some((self.quick_view, now));
+        self.quick_view_from = (self.config.effects.strength(Effect::Morph) > 0.0).then_some((self.quick_view, now));
         self.quick_view = view;
         self.quick_hover = None;
         self.quick_selected = 0;
         self.sync(now);
-    }
-
-    /// Logging out takes a second press within a few seconds; returns
-    /// whether this press confirms it.
-    pub fn arm_logout(&mut self, now: Time) -> bool {
-        if self.logout_armed_at.is_some_and(|since| now - since < LOGOUT_CONFIRM) {
-            self.logout_armed_at = None;
-            return true;
-        }
-        self.logout_armed_at = Some(now);
-        self.quick_bounced.insert(quick::Action::Logout, now);
-        self.sync(now);
-        false
     }
 
     /// The actions the keyboard walks through on the current page.
@@ -5407,12 +5390,13 @@ impl Island {
                     quick::Action::MediaPrevious, quick::Action::MediaPlayPause, quick::Action::MediaNext,
                     quick::Action::MediaClear]);
                 media.into_iter().flatten()
-                    .chain(quick::ACTIONS.iter().copied()
+                    .chain(std::iter::once(quick::Action::Outputs).chain(quick::SHORTCUTS)
                         .filter(|a| *a != quick::Action::Outputs || !self.controls.sinks.is_empty()))
                     .collect()
             }
             quick::View::Sound => (0..self.controls.sinks.len()).map(quick::Action::Sink)
                 .chain(self.controls.mic.is_some().then_some(quick::Action::MicMute)).collect(),
+            quick::View::Settings => crate::effects::ALL.map(quick::Action::Toggle).to_vec(),
             quick::View::Sections => quick::SECTIONS.iter().map(|s| quick::Action::Section(*s)).collect(),
         }
     }
@@ -5423,6 +5407,13 @@ impl Island {
         if keys.is_empty() { return None; }
         self.quick_selected = self.quick_selected.min(keys.len() - 1);
         match key {
+            "increase" | "decrease" => {
+                if let quick::Action::Toggle(effect) = keys[self.quick_selected] {
+                    let change = if key == "increase" { 5 } else { -5 };
+                    let level = (self.config.effects.strength(effect) * 100.0).round() as i16;
+                    self.config.effects.set(effect, level + change);
+                }
+            }
             "next" => self.quick_selected = (self.quick_selected + 1) % keys.len(),
             "prev" => self.quick_selected = (self.quick_selected + keys.len() - 1) % keys.len(),
             "enter" => {
@@ -5457,7 +5448,9 @@ impl Island {
         let offset = self.tug_now(now);
         self.tug = Some(Tug { from: (px, py), engaged: false, offset, velocity: (0.0, 0.0), at: now });
         // caught mid-wobble: it stays where it is, in the hand
-        let o = (px - rubber_inverse(offset.0, TUG_SIDE), py - rubber_inverse(offset.1, if offset.1 > 0.0 { TUG_DOWN } else { TUG_UP }));
+        let stretch = self.config.effects.strength(Effect::Stretch).max(0.01);
+        let o = (px - rubber_inverse(offset.0 / stretch, TUG_SIDE),
+            py - rubber_inverse(offset.1 / stretch, if offset.1 > 0.0 { TUG_DOWN } else { TUG_UP }));
         if offset.0.abs() > 3.0 || offset.1.abs() > 3.0 {
             self.tug = Some(Tug { from: o, engaged: true, offset, velocity: (0.0, 0.0), at: now });
         }
@@ -5482,7 +5475,9 @@ impl Island {
             }
             tug.engaged = true;
         }
-        let offset = tug_offset(dx, dy);
+        let stretch = self.config.effects.strength(Effect::Stretch);
+        let (x, y) = tug_offset(dx, dy);
+        let offset = (x * stretch, y * stretch);
         let dt = now - tug.at;
         if dt > 0.004 {
             // smoothed, so a last jittery event does not set the throw
@@ -5504,13 +5499,16 @@ impl Island {
         // a pointer that rested before letting go throws nothing
         let fresh = now - tug.at < 0.08;
         let (vx, vy) = if fresh { tug.velocity } else { (0.0, 0.0) };
-        self.tug_x.release(tug.offset.0, vx.clamp(-1500.0, 1500.0), 0.0, now);
-        self.tug_y.release(tug.offset.1, vy.clamp(-1500.0, 1500.0), 0.0, now);
+        let bounce = self.config.effects.strength(Effect::Bounce);
+        for (spring, offset, velocity) in [(&mut self.tug_x, tug.offset.0, vx), (&mut self.tug_y, tug.offset.1, vy)] {
+            *spring = Spring::new(0.0, TUG_RESPONSE, 1.0 - bounce * (1.0 - TUG_DAMPING));
+            spring.release(offset, bounce * velocity.clamp(-1500.0, 1500.0), 0.0, now);
+        }
         // the edge it pulled snaps back, and a ripple runs to the corners
         if self.config.edge_light {
             let strength = (tug.offset.1.max(0.0) / TUG_DOWN).max(tug.offset.0.abs() / TUG_SIDE * 0.5);
             let cx = self.island_cx(now) + tug.offset.0;
-            self.membrane.ripple(cx, strength, now);
+            self.membrane.ripple(cx, strength * self.config.effects.strength(Effect::Ripple), now);
         }
         true
     }
@@ -5780,7 +5778,7 @@ impl Island {
         let shown = self.config.compact;
         self.unread_halo.set(if shown.unread && self.center.unread() > 0 { 1.0 } else { 0.0 }, now);
         let cx = cx - self.config.dodge * self.dodge.state(now).x * (1.0 - self.panel.state(now).x);
-        let mut painted = self.edge.draw(cr, w, h, cx, self.config.screen_corners, now);
+        let mut painted = self.edge.draw_scaled(cr, w, h, cx, self.config.screen_corners, now, self.config.effects.strength(Effect::Light));
         painted.extend(self.curtain.draw_shutter(cr, w, h, self.config.screen_corners, now));
         // the screen closing into the island (or coming out of it): over
         // the light, under the island
@@ -5855,7 +5853,7 @@ impl Island {
         // a workspace switched or a tray menu opened: a ripple from there
         if let Some((x, strength)) = self.bar.take_splash() {
             if self.config.edge_light && !self.hidden.fullscreen {
-                self.membrane.ripple(x, strength, now);
+                self.membrane.ripple(x, strength * self.config.effects.strength(Effect::Ripple), now);
             }
         }
         frame
@@ -6539,10 +6537,9 @@ mod tests {
             playing.quick_hover = Some(quick::Action::MediaPlayPause);
             gallery_shot("02e-quick-menu-playing", &mut playing, 10.0);
         }
-        island.arm_logout(12.0);
-        island.quick_hover = Some(quick::Action::Sleep);
+        island.quick_hover = Some(quick::Action::Night);
         island.sync(12.0);
-        gallery_shot_after("02b-quick-menu-armed", &mut island, 12.0, 0.6);
+        gallery_shot_after("02b-quick-menu-hover", &mut island, 12.0, 0.6);
         island.close_quick_menu(13.0);
         island.recorder = true;
         island.recorder_event(crate::recorder::Event::Started { pid: 1 }, 13.0);
@@ -6567,6 +6564,10 @@ mod tests {
         sections.open_sections(10.0);
         sections.quick_key("next", 10.0);
         gallery_shot("02g-sections", &mut sections, 10.0);
+        sections.quick_show(quick::View::Settings, 13.0);
+        sections.config.effects.set(Effect::Bounce, 60);
+        sections.config.effects.toggle(Effect::Ripple);
+        gallery_shot("02h-settings", &mut sections, 13.0);
 
 
         let mut island = gallery_island();
@@ -7187,7 +7188,7 @@ mod tests {
         assert!(island.keyboard_panel_open());
         island.draw(&cr, &renderer, 490.0, 10.7);
         let r = island.quick_rect.expect("menu should accept pointer input after unfolding");
-        for i in 0..12 {
+        for i in 0..quick::SHORTCUTS.len() {
             let (action, x, y) = quick::shortcut_centre(i);
             assert_eq!(island.quick_action_at(r.x + x, r.y + y), Some(action));
         }
@@ -7269,6 +7270,22 @@ mod tests {
         island.draw(&cr, &renderer, 490.0, 11.1);
         assert!(island.center_rect.is_some());
         assert!(island.quick_retiring_at.is_none());
+    }
+
+    #[test]
+    fn settings_keyboard_adjusts_the_selected_effect_and_can_disable_morphing() {
+        let mut island = Island::new(Config::default());
+        island.open_sections(10.0);
+        island.quick_show(quick::View::Settings, 11.0);
+        island.quick_key("decrease", 11.1);
+        assert_eq!(island.config.effects.percent(Effect::Stretch), 95);
+        island.quick_key("next", 11.2);
+        assert_eq!(island.quick_key("enter", 11.3), Some(quick::Action::Toggle(Effect::Bounce)));
+        island.config.effects.toggle(Effect::Morph);
+        island.close_quick_menu(12.0);
+        assert_eq!(island.pill.state(12.0).x, 0.0);
+        island.open_sections(13.0);
+        assert_eq!(island.pill.state(13.0).x, 1.0);
     }
 
     #[test]

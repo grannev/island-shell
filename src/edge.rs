@@ -163,7 +163,12 @@ impl Edge {
     /// Paint the light for `now` on an output `w`×`h` whose corners have
     /// `radius`, with the island centred on `cx`. Returns the strips it
     /// painted (empty when dark).
+    #[cfg(test)]
     pub fn draw(&mut self, cr: &Context, w: f64, h: f64, cx: f64, radius: f64, now: Time) -> Vec<Rect> {
+        self.draw_scaled(cr, w, h, cx, radius, now, 1.0)
+    }
+
+    pub fn draw_scaled(&mut self, cr: &Context, w: f64, h: f64, cx: f64, radius: f64, now: Time, gain: f64) -> Vec<Rect> {
         let r = radius.clamp(0.0, w.min(h) / 2.0);
         self.pulses.retain(|p| now - p.start < p.wave.duration());
         if self.breath.is_some_and(|(_, _, end)| end.is_some_and(|e| now - e >= BREATH_FADE)) {
@@ -176,6 +181,10 @@ impl Edge {
         // the frame's inner edge, round the island and the bar's drops
         let island = self.island.map(|(rect, radius)| crate::outline::Island { rect, radius, fillet: ISLAND_FILLET });
         let outline = crate::outline::Outline::new(w, h, r, island, cx, self.drops);
+        if gain == 0.0 { return Vec::new(); }
+        let paint = |colour, strength: &dyn Fn(f64, f64, f64) -> f64| {
+            outline.paint(cr, colour, &|s, x, y| gain * strength(s, x, y))
+        };
         let half = outline.len / 2.0;
         let far = half + SOFT;
         // a notification's light runs past the corners a little way down
@@ -190,14 +199,14 @@ impl Edge {
         let side = |x: f64| x < r + 1.0 || x > w - r - 1.0;
         if self.ember > 0.0 {
             let ember = self.ember;
-            painted.extend(outline.paint(cr, FAILURE_RED, &|_, x, y| {
+            painted.extend(paint(FAILURE_RED, &|_, x, y| {
                 // distance from the nearer bottom corner, along the edges
                 let d = (h - y) + x.min(w - x);
                 if d > 4.0 * EMBER_REACH { 0.0 } else { ember * (-d / EMBER_REACH).exp() }
             }));
         }
         if let Some((colour, strength)) = self.ambient {
-            painted.extend(outline.paint(cr, colour, &|_, x, y| {
+            painted.extend(paint(colour, &|_, x, y| {
                 // brightest under the middle of the screen, as if lit from
                 // behind it, and up the lower part of the sides
                 let bottom = if low(y) { strength * (0.55 + 0.45 * (std::f64::consts::PI * x / w).sin()) } else { 0.0 };
@@ -212,7 +221,7 @@ impl Edge {
                 let fill = if k < 0.35 { ease_out(k / 0.35) } else if k < 0.5 { 1.0 } else { 1.0 - smooth((k - 0.5) / 0.5) };
                 let alpha = smooth(k / 0.06) * (1.0 - smooth((k - 0.75) / 0.25));
                 let surface = h * 0.55 * fill;
-                painted.extend(outline.paint(cr, p.colour, &|_, x, y| {
+                painted.extend(paint(p.colour, &|_, x, y| {
                     let bottom = if low(y) { 0.8 * alpha } else { 0.0 };
                     // the liquid's surface is soft, a little brighter
                     let up = if side(x) {
@@ -246,7 +255,7 @@ impl Edge {
                     let at = (w / 2.0 + lead + 120.0) * ease_out(k);
                     let alpha = (1.0 - k).powf(1.3) * rise;
                     let len = outline.len;
-                    painted.extend(outline.paint(cr, p.colour, &|s, _, _| {
+                    painted.extend(paint(p.colour, &|s, _, _| {
                         // only its own way round, from the island
                         let along = if right { s } else { len - s };
                         if along > len / 2.0 { return 0.0; }
@@ -265,12 +274,12 @@ impl Edge {
                 }
             };
             if stops.iter().any(|s| s.1 > 0.003) {
-                painted.extend(outline.paint(cr, p.colour, &|s, _, _| strength_at(&stops, both_ways(s))));
+                painted.extend(paint(p.colour, &|s, _, _| strength_at(&stops, both_ways(s))));
             }
             // the head burns whiter than the light it drags behind it, as a
             // source does against its own glow
             if let Some((at, alpha)) = head.filter(|h| h.1 > 0.01) {
-                painted.extend(outline.paint(cr, hot(p.colour), &|s, _, _| {
+                painted.extend(paint(hot(p.colour), &|s, _, _| {
                     let d = both_ways(s) - at;
                     if d.abs() > 3.0 * HEAD { 0.0 } else { HEAD_STRENGTH * alpha * (-(d / HEAD).powi(2)).exp() }
                 }));
@@ -284,9 +293,9 @@ impl Edge {
             let strength = fade_in * fade_out * breathe;
             // a steady rim, and a paler wave of light going round on it
             let rim = 0.5 * strength;
-            painted.extend(outline.paint(cr, colour, &|_, _, _| rim));
+            painted.extend(paint(colour, &|_, _, _| rim));
             let wave = front(ease_out(phase) * far, 0.75 * strength * (1.0 - phase * 0.6), 0.0);
-            painted.extend(outline.paint(cr, hot(colour), &|s, _, _| strength_at(&wave, both_ways(s))));
+            painted.extend(paint(hot(colour), &|s, _, _| strength_at(&wave, both_ways(s))));
         }
         painted
     }
